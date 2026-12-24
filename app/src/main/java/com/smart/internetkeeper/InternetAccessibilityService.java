@@ -3,6 +3,7 @@ package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -15,19 +16,31 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     private static final String TAG = "InternetKeeper";
 
-    private static final long CHECK_INTERVAL = 5 * 60 * 1000;
-
     private Handler handler;
-    private boolean monitoring = false;
+    private SharedPreferences preferences;
+    private boolean running = false;
 
     private final Runnable monitorTask = new Runnable() {
         @Override
         public void run() {
-            if (!monitoring) return;
 
-            checkInternetConnection();
+            if (!running) return;
 
-            handler.postDelayed(this, CHECK_INTERVAL);
+            boolean enabled = preferences.getBoolean(
+                "monitor_enabled", false
+            );
+
+            if (enabled) {
+                checkInternetConnection();
+            }
+
+            int minutes = preferences.getInt(
+                "interval_minutes", 5
+            );
+
+            long interval = Math.max(1, minutes) * 60 * 1000L;
+
+            handler.postDelayed(this, interval);
         }
     };
 
@@ -35,12 +48,18 @@ public class InternetAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
 
-        handler = new Handler(Looper.getMainLooper());
-        monitoring = true;
+        preferences = getSharedPreferences(
+            "InternetKeeperSettings",
+            Context.MODE_PRIVATE
+        );
 
-        Log.d(TAG, "Internet monitoring started");
+        handler = new Handler(Looper.getMainLooper());
+
+        running = true;
 
         handler.post(monitorTask);
+
+        Log.d(TAG, "Service connected");
     }
 
     private void checkInternetConnection() {
@@ -55,7 +74,7 @@ public class InternetAccessibilityService extends AccessibilityService {
         Network network = manager.getActiveNetwork();
 
         if (network == null) {
-            Log.d(TAG, "No active internet connection");
+            Log.d(TAG, "No active network");
             return;
         }
 
@@ -63,11 +82,6 @@ public class InternetAccessibilityService extends AccessibilityService {
             manager.getNetworkCapabilities(network);
 
         if (capabilities == null) return;
-
-        boolean hasInternet =
-            capabilities.hasCapability(
-                NetworkCapabilities.NET_CAPABILITY_INTERNET
-            );
 
         boolean validated =
             capabilities.hasCapability(
@@ -84,34 +98,31 @@ public class InternetAccessibilityService extends AccessibilityService {
                 NetworkCapabilities.TRANSPORT_CELLULAR
             );
 
-        if (hasInternet && validated) {
-
-            if (wifi) {
-                Log.d(TAG, "Internet connected through Wi-Fi");
-            } else if (mobile) {
-                Log.d(TAG, "Internet connected through mobile data");
-            } else {
-                Log.d(TAG, "Internet connected through another network");
-            }
-
+        if (!validated) {
+            Log.d(TAG, "Internet unavailable");
+        } else if (wifi) {
+            Log.d(TAG, "Connected through Wi-Fi");
+        } else if (mobile) {
+            Log.d(TAG, "Connected through mobile data");
         } else {
-            Log.d(TAG, "Internet connection unavailable");
+            Log.d(TAG, "Connected through another network");
         }
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // No user interface interaction at this stage.
+        // No notification or popup.
     }
 
     @Override
     public void onInterrupt() {
-        Log.d(TAG, "Monitoring interrupted");
+        Log.d(TAG, "Service interrupted");
     }
 
     @Override
     public void onDestroy() {
-        monitoring = false;
+
+        running = false;
 
         if (handler != null) {
             handler.removeCallbacks(monitorTask);
