@@ -3,9 +3,7 @@ package com.smart.internetkeeper;
 
 import android.app.Activity;
 import android.os.Bundle;
-import android.content.Intent;
 import android.content.SharedPreferences;
-import android.provider.Settings;
 import android.view.Gravity;
 import android.widget.*;
 
@@ -94,16 +92,6 @@ public class MainActivity extends Activity {
 
         intervalSpinner.setSelection(selectedIndex);
         layout.addView(intervalSpinner);
-
-        Button accessibilityButton = new Button(this);
-        accessibilityButton.setText("Accessibility Settings");
-        layout.addView(accessibilityButton);
-
-        accessibilityButton.setOnClickListener(v ->
-            startActivity(
-                new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            )
-        );
 
         boolean enabled = preferences.getBoolean(
             "monitor_enabled", false
