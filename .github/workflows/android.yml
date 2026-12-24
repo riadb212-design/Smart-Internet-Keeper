@@ -41,6 +41,42 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
+      - name: Validate XML Files
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          import sys
+
+          files = [
+              "app/src/main/AndroidManifest.xml",
+              "app/src/main/res/xml/accessibility_service_config.xml",
+              "app/src/main/res/values/strings.xml"
+          ]
+
+          failed = False
+
+          for file in files:
+              try:
+                  ET.parse(file)
+                  print("XML OK:", file)
+              except ET.ParseError as error:
+                  print("XML ERROR:", file)
+                  print("Details:", error)
+                  failed = True
+              except Exception as error:
+                  print("FILE ERROR:", file)
+                  print("Details:", error)
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+
+          print("All XML files are valid.")
+          PY
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace --info
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
