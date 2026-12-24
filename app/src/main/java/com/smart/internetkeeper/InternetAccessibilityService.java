@@ -7,6 +7,7 @@ import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -21,6 +22,11 @@ public class InternetAccessibilityService extends AccessibilityService {
     private ConnectivityManager connectivityManager;
 
     private boolean running = false;
+    private boolean wifiCallbackRegistered = false;
+    private boolean mobileCallbackRegistered = false;
+
+    private ConnectivityManager.NetworkCallback wifiCallback;
+    private ConnectivityManager.NetworkCallback mobileCallback;
 
     private final Runnable monitorTask = new Runnable() {
         @Override
@@ -28,12 +34,8 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             if (!running) return;
 
-            boolean enabled = preferences.getBoolean(
-                "monitor_enabled", false
-            );
-
-            if (enabled) {
-                checkInternetConnection();
+            if (isMonitoringEnabled()) {
+                checkAllNetworks();
             }
 
             int minutes = preferences.getInt(
@@ -45,35 +47,6 @@ public class InternetAccessibilityService extends AccessibilityService {
             handler.postDelayed(this, interval);
         }
     };
-
-    private final ConnectivityManager.NetworkCallback networkCallback =
-        new ConnectivityManager.NetworkCallback() {
-
-            @Override
-            public void onAvailable(Network network) {
-                if (isMonitoringEnabled()) {
-                    Log.d(TAG, "Network available");
-                    checkInternetConnection();
-                }
-            }
-
-            @Override
-            public void onLost(Network network) {
-                if (isMonitoringEnabled()) {
-                    Log.d(TAG, "Network lost");
-                }
-            }
-
-            @Override
-            public void onCapabilitiesChanged(
-                Network network,
-                NetworkCapabilities capabilities
-            ) {
-                if (isMonitoringEnabled()) {
-                    checkNetworkCapabilities(capabilities);
-                }
-            }
-        };
 
     @Override
     protected void onServiceConnected() {
@@ -91,19 +64,11 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         running = true;
 
-        if (connectivityManager != null) {
-            try {
-                connectivityManager.registerDefaultNetworkCallback(
-                    networkCallback
-                );
-            } catch (Exception e) {
-                Log.e(TAG, "Network callback registration failed", e);
-            }
-        }
+        registerNetworkMonitoring();
 
         handler.post(monitorTask);
 
-        Log.d(TAG, "Service connected");
+        Log.d(TAG, "Monitoring service connected");
     }
 
     private boolean isMonitoringEnabled() {
@@ -111,52 +76,129 @@ public class InternetAccessibilityService extends AccessibilityService {
             preferences.getBoolean("monitor_enabled", false);
     }
 
-    private void checkInternetConnection() {
+    private void registerNetworkMonitoring() {
 
         if (connectivityManager == null) return;
 
-        Network network = connectivityManager.getActiveNetwork();
+        NetworkRequest wifiRequest = new NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build();
 
-        if (network == null) {
-            Log.d(TAG, "No active network");
-            return;
+        NetworkRequest mobileRequest = new NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .build();
+
+        wifiCallback = createCallback("Wi-Fi");
+        mobileCallback = createCallback("Mobile data");
+
+        try {
+            connectivityManager.registerNetworkCallback(
+                wifiRequest, wifiCallback
+            );
+            wifiCallbackRegistered = true;
+        } catch (Exception e) {
+            Log.e(TAG, "Wi-Fi monitoring registration failed", e);
         }
 
-        NetworkCapabilities capabilities =
-            connectivityManager.getNetworkCapabilities(network);
-
-        checkNetworkCapabilities(capabilities);
+        try {
+            connectivityManager.registerNetworkCallback(
+                mobileRequest, mobileCallback
+            );
+            mobileCallbackRegistered = true;
+        } catch (Exception e) {
+            Log.e(TAG, "Mobile monitoring registration failed", e);
+        }
     }
 
-    private void checkNetworkCapabilities(
+    private ConnectivityManager.NetworkCallback createCallback(
+        String networkName
+    ) {
+        return new ConnectivityManager.NetworkCallback() {
+
+            @Override
+            public void onAvailable(Network network) {
+                if (isMonitoringEnabled()) {
+                    Log.d(TAG, networkName + " network available");
+                }
+            }
+
+            @Override
+            public void onLost(Network network) {
+                if (isMonitoringEnabled()) {
+                    Log.d(TAG, networkName + " network lost");
+                }
+            }
+
+            @Override
+            public void onCapabilitiesChanged(
+                Network network,
+                NetworkCapabilities capabilities
+            ) {
+                if (isMonitoringEnabled()) {
+                    checkNetwork(networkName, capabilities);
+                }
+            }
+        };
+    }
+
+    private void checkAllNetworks() {
+
+        if (connectivityManager == null) return;
+
+        Network[] networks = connectivityManager.getAllNetworks();
+
+        boolean wifiFound = false;
+        boolean mobileFound = false;
+
+        for (Network network : networks) {
+
+            NetworkCapabilities capabilities =
+                connectivityManager.getNetworkCapabilities(network);
+
+            if (capabilities == null) continue;
+
+            if (capabilities.hasTransport(
+                NetworkCapabilities.TRANSPORT_WIFI)) {
+
+                wifiFound = true;
+                checkNetwork("Wi-Fi", capabilities);
+
+            } else if (capabilities.hasTransport(
+                NetworkCapabilities.TRANSPORT_CELLULAR)) {
+
+                mobileFound = true;
+                checkNetwork("Mobile data", capabilities);
+            }
+        }
+
+        if (!wifiFound) {
+            Log.d(TAG, "Wi-Fi network unavailable");
+        }
+
+        if (!mobileFound) {
+            Log.d(TAG, "Mobile network unavailable");
+        }
+    }
+
+    private void checkNetwork(
+        String networkName,
         NetworkCapabilities capabilities
     ) {
 
-        if (capabilities == null) return;
+        boolean validated = capabilities.hasCapability(
+            NetworkCapabilities.NET_CAPABILITY_VALIDATED
+        );
 
-        boolean validated =
-            capabilities.hasCapability(
-                NetworkCapabilities.NET_CAPABILITY_VALIDATED
-            );
+        boolean internet = capabilities.hasCapability(
+            NetworkCapabilities.NET_CAPABILITY_INTERNET
+        );
 
-        boolean wifi =
-            capabilities.hasTransport(
-                NetworkCapabilities.TRANSPORT_WIFI
-            );
-
-        boolean mobile =
-            capabilities.hasTransport(
-                NetworkCapabilities.TRANSPORT_CELLULAR
-            );
-
-        if (!validated) {
-            Log.d(TAG, "Internet unavailable");
-        } else if (wifi) {
-            Log.d(TAG, "Connected through Wi-Fi");
-        } else if (mobile) {
-            Log.d(TAG, "Connected through mobile data");
+        if (internet && validated) {
+            Log.d(TAG, networkName + " has working internet");
         } else {
-            Log.d(TAG, "Connected through another network");
+            Log.d(TAG, networkName + " has no validated internet");
         }
     }
 
@@ -167,7 +209,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
-        Log.d(TAG, "Service interrupted");
+        Log.d(TAG, "Monitoring interrupted");
     }
 
     @Override
@@ -180,12 +222,25 @@ public class InternetAccessibilityService extends AccessibilityService {
         }
 
         if (connectivityManager != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(
-                    networkCallback
-                );
-            } catch (Exception e) {
-                Log.e(TAG, "Network callback removal failed", e);
+
+            if (wifiCallbackRegistered && wifiCallback != null) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(
+                        wifiCallback
+                    );
+                } catch (Exception e) {
+                    Log.e(TAG, "Wi-Fi callback removal failed", e);
+                }
+            }
+
+            if (mobileCallbackRegistered && mobileCallback != null) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(
+                        mobileCallback
+                    );
+                } catch (Exception e) {
+                    Log.e(TAG, "Mobile callback removal failed", e);
+                }
             }
         }
 
