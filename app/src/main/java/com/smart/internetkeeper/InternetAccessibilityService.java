@@ -18,6 +18,8 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     private Handler handler;
     private SharedPreferences preferences;
+    private ConnectivityManager connectivityManager;
+
     private boolean running = false;
 
     private final Runnable monitorTask = new Runnable() {
@@ -44,6 +46,35 @@ public class InternetAccessibilityService extends AccessibilityService {
         }
     };
 
+    private final ConnectivityManager.NetworkCallback networkCallback =
+        new ConnectivityManager.NetworkCallback() {
+
+            @Override
+            public void onAvailable(Network network) {
+                if (isMonitoringEnabled()) {
+                    Log.d(TAG, "Network available");
+                    checkInternetConnection();
+                }
+            }
+
+            @Override
+            public void onLost(Network network) {
+                if (isMonitoringEnabled()) {
+                    Log.d(TAG, "Network lost");
+                }
+            }
+
+            @Override
+            public void onCapabilitiesChanged(
+                Network network,
+                NetworkCapabilities capabilities
+            ) {
+                if (isMonitoringEnabled()) {
+                    checkNetworkCapabilities(capabilities);
+                }
+            }
+        };
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
@@ -55,23 +86,36 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         handler = new Handler(Looper.getMainLooper());
 
+        connectivityManager = (ConnectivityManager)
+            getSystemService(Context.CONNECTIVITY_SERVICE);
+
         running = true;
+
+        if (connectivityManager != null) {
+            try {
+                connectivityManager.registerDefaultNetworkCallback(
+                    networkCallback
+                );
+            } catch (Exception e) {
+                Log.e(TAG, "Network callback registration failed", e);
+            }
+        }
 
         handler.post(monitorTask);
 
         Log.d(TAG, "Service connected");
     }
 
+    private boolean isMonitoringEnabled() {
+        return preferences != null &&
+            preferences.getBoolean("monitor_enabled", false);
+    }
+
     private void checkInternetConnection() {
 
-        ConnectivityManager manager =
-            (ConnectivityManager) getSystemService(
-                Context.CONNECTIVITY_SERVICE
-            );
+        if (connectivityManager == null) return;
 
-        if (manager == null) return;
-
-        Network network = manager.getActiveNetwork();
+        Network network = connectivityManager.getActiveNetwork();
 
         if (network == null) {
             Log.d(TAG, "No active network");
@@ -79,7 +123,14 @@ public class InternetAccessibilityService extends AccessibilityService {
         }
 
         NetworkCapabilities capabilities =
-            manager.getNetworkCapabilities(network);
+            connectivityManager.getNetworkCapabilities(network);
+
+        checkNetworkCapabilities(capabilities);
+    }
+
+    private void checkNetworkCapabilities(
+        NetworkCapabilities capabilities
+    ) {
 
         if (capabilities == null) return;
 
@@ -111,7 +162,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // No notification or popup.
+        // No visible information or notifications.
     }
 
     @Override
@@ -126,6 +177,16 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         if (handler != null) {
             handler.removeCallbacks(monitorTask);
+        }
+
+        if (connectivityManager != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(
+                    networkCallback
+                );
+            } catch (Exception e) {
+                Log.e(TAG, "Network callback removal failed", e);
+            }
         }
 
         super.onDestroy();
