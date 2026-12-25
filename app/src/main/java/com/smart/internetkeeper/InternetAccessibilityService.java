@@ -9,11 +9,9 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.accessibility.AccessibilityEvent;
 
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
@@ -21,20 +19,25 @@ import java.util.concurrent.TimeUnit;
 public class InternetAccessibilityService extends AccessibilityService {
 
     private static final String PREFS = "InternetKeeperSettings";
-    private static final String LAST_WIFI_ATTEMPT = "last_wifi_attempt";
 
-    private static final long WIFI_ACTION_DELAY = 1200;
-    private static final long RETRY_LIMIT = 15 * 60 * 1000L;
+    private static final String LAST_WIFI_ATTEMPT = "last_wifi_attempt";
+    private static final String LAST_MOBILE_ATTEMPT = "last_mobile_attempt";
+
+    private static final long RETRY_LIMIT =
+            TimeUnit.MINUTES.toMillis(15);
+
+    private static final long PANEL_DELAY = 1500;
 
     private Handler handler;
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
     private WifiManager wifiManager;
 
-    private boolean running = false;
-    private boolean wifiCallbackRegistered = false;
-    private boolean mobileCallbackRegistered = false;
-    private boolean waitingForQuickSettings = false;
+    private boolean running;
+    private boolean waitingForQuickSettings;
+
+    private boolean wifiCallbackRegistered;
+    private boolean mobileCallbackRegistered;
 
     private ConnectivityManager.NetworkCallback wifiCallback;
     private ConnectivityManager.NetworkCallback mobileCallback;
@@ -47,6 +50,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             if (isMonitoringAllowed()) {
                 checkWifi();
+                checkMobileData();
             }
 
             int minutes = preferences.getInt(
@@ -66,36 +70,56 @@ public class InternetAccessibilityService extends AccessibilityService {
         @Override
         public void run() {
 
-            waitingForQuickSettings = false;
-
-            if (!isMonitoringAllowed()) return;
-
-            if (isWifiEnabled()) return;
+            if (!isMonitoringAllowed()) {
+                closeQuickSettings();
+                return;
+            }
 
             AccessibilityNodeInfo root =
                     getRootInActiveWindow();
 
-            if (root == null) return;
+            if (root == null) {
+                closeQuickSettings();
+                return;
+            }
 
-            AccessibilityNodeInfo wifiNode =
-                    findWifiToggle(root);
+            // First preference: restore Wi-Fi if confirmed OFF.
+            if (!hasValidatedWifi() && isWifiConfirmedOff()) {
 
-            if (wifiNode == null) return;
+                AccessibilityNodeInfo wifiNode =
+                        findNetworkToggle(root, false);
 
-            if (!isExplicitlyOff(wifiNode)) return;
+                if (wifiNode != null &&
+                        isExplicitlyOff(wifiNode)) {
 
-            wifiNode.performAction(
-                    AccessibilityNodeInfo.ACTION_CLICK
-            );
+                    boolean clicked = wifiNode.performAction(
+                            AccessibilityNodeInfo.ACTION_CLICK
+                    );
 
-            handler.postDelayed(() -> {
+                    if (clicked) {
+                        closeQuickSettingsDelayed();
+                        return;
+                    }
+                }
+            }
 
-                if (!running) return;
+            // Second preference: mobile data, only when neither
+            // Wi-Fi nor mobile data currently has validated internet.
+            if (!hasValidatedWifi() && !hasValidatedMobile()) {
 
-                // No repeated clicks if the result is uncertain.
-                // The next monitoring cycle will verify the state.
+                AccessibilityNodeInfo mobileNode =
+                        findNetworkToggle(root, true);
 
-            }, 2000);
+                if (mobileNode != null &&
+                        isExplicitlyOff(mobileNode)) {
+
+                    mobileNode.performAction(
+                            AccessibilityNodeInfo.ACTION_CLICK
+                    );
+                }
+            }
+
+            closeQuickSettingsDelayed();
         }
     };
 
@@ -122,7 +146,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         registerNetworkMonitoring();
 
-                handler.post(monitorTask);
+        handler.post(monitorTask);
     }
 
     private boolean isMonitoringAllowed() {
@@ -135,15 +159,14 @@ public class InternetAccessibilityService extends AccessibilityService {
                         "accessibility_consent", false);
     }
 
-    private boolean isWifiEnabled() {
+    private boolean isWifiConfirmedOff() {
 
-        if (wifiManager == null) return true;
+        if (wifiManager == null) return false;
 
         try {
-            return wifiManager.isWifiEnabled();
+            return !wifiManager.isWifiEnabled();
         } catch (Exception ignored) {
-            // Unknown state: never attempt a toggle.
-            return true;
+            return false;
         }
     }
 
@@ -151,32 +174,61 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         if (!isMonitoringAllowed()) return;
 
-        if (connectivityManager == null) return;
-
-        // Do not interfere with a working Wi-Fi connection.
         if (hasValidatedWifi()) return;
 
-        // Only attempt restoration when Wi-Fi is confirmed OFF.
-        if (isWifiEnabled()) return;
+        if (!isWifiConfirmedOff()) return;
 
-        long lastAttempt = preferences.getLong(
-                LAST_WIFI_ATTEMPT, 0
-        );
+        if (wasRecentlyAttempted(LAST_WIFI_ATTEMPT)) return;
 
-        long now = System.currentTimeMillis();
-
-        if (now - lastAttempt < RETRY_LIMIT) {
-            return;
-        }
-
-        preferences.edit()
-                .putLong(LAST_WIFI_ATTEMPT, now)
-                .apply();
+        saveAttempt(LAST_WIFI_ATTEMPT);
 
         openQuickSettings();
     }
 
+    private void checkMobileData() {
+
+        if (!isMonitoringAllowed()) return;
+
+        // Never interfere with a working Wi-Fi connection.
+        if (hasValidatedWifi()) return;
+
+        // Do not interfere with working mobile data.
+        if (hasValidatedMobile()) return;
+
+        if (wasRecentlyAttempted(LAST_MOBILE_ATTEMPT)) return;
+
+        saveAttempt(LAST_MOBILE_ATTEMPT);
+
+        openQuickSettings();
+    }
+
+    private boolean wasRecentlyAttempted(String key) {
+
+        long last = preferences.getLong(key, 0);
+
+        return System.currentTimeMillis() - last < RETRY_LIMIT;
+    }
+
+    private void saveAttempt(String key) {
+
+        preferences.edit()
+                .putLong(key, System.currentTimeMillis())
+                .apply();
+    }
+
     private boolean hasValidatedWifi() {
+        return hasValidatedTransport(
+                NetworkCapabilities.TRANSPORT_WIFI
+        );
+    }
+
+    private boolean hasValidatedMobile() {
+        return hasValidatedTransport(
+                NetworkCapabilities.TRANSPORT_CELLULAR
+        );
+    }
+
+    private boolean hasValidatedTransport(int transport) {
 
         if (connectivityManager == null) return false;
 
@@ -191,19 +243,20 @@ public class InternetAccessibilityService extends AccessibilityService {
 
                 if (capabilities == null) continue;
 
-                boolean wifi = capabilities.hasTransport(
-                        NetworkCapabilities.TRANSPORT_WIFI
-                );
+                boolean correctTransport =
+                        capabilities.hasTransport(transport);
 
-                boolean internet = capabilities.hasCapability(
-                        NetworkCapabilities.NET_CAPABILITY_INTERNET
-                );
+                boolean internet =
+                        capabilities.hasCapability(
+                                NetworkCapabilities.NET_CAPABILITY_INTERNET
+                        );
 
-                boolean validated = capabilities.hasCapability(
-                        NetworkCapabilities.NET_CAPABILITY_VALIDATED
-                );
+                boolean validated =
+                        capabilities.hasCapability(
+                                NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                        );
 
-                if (wifi && internet && validated) {
+                if (correctTransport && internet && validated) {
                     return true;
                 }
             }
@@ -232,16 +285,37 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         handler.postDelayed(
                 wifiActionTask,
-                WIFI_ACTION_DELAY
+                PANEL_DELAY
         );
     }
 
-    private AccessibilityNodeInfo findWifiToggle(
-            AccessibilityNodeInfo node) {
+    private void closeQuickSettingsDelayed() {
+
+        handler.postDelayed(
+                this::closeQuickSettings,
+                800
+        );
+    }
+
+    private void closeQuickSettings() {
+
+        if (waitingForQuickSettings) {
+            performGlobalAction(GLOBAL_ACTION_BACK);
+        }
+
+        waitingForQuickSettings = false;
+    }
+
+    private AccessibilityNodeInfo findNetworkToggle(
+            AccessibilityNodeInfo node,
+            boolean mobile) {
 
         if (node == null) return null;
 
-        if (isWifiNode(node) && isExplicitlyOff(node)) {
+        if (isNetworkNode(node, mobile)
+                && isExplicitlyOff(node)
+                && node.isClickable()) {
+
             return node;
         }
 
@@ -250,7 +324,7 @@ public class InternetAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
 
             AccessibilityNodeInfo result =
-                    findWifiToggle(child);
+                    findNetworkToggle(child, mobile);
 
             if (result != null) {
                 return result;
@@ -260,31 +334,58 @@ public class InternetAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    private boolean isWifiNode(AccessibilityNodeInfo node) {
+    private boolean isNetworkNode(
+            AccessibilityNodeInfo node,
+            boolean mobile) {
 
-        String viewId = node.getViewIdResourceName();
+        String id = node.getViewIdResourceName();
 
-        if (viewId != null &&
-                viewId.toLowerCase(Locale.ROOT).contains("wifi")) {
-            return true;
+        if (id != null) {
+
+            String lowerId = id.toLowerCase(Locale.ROOT);
+
+            if (mobile &&
+                    (lowerId.contains("mobile_data")
+                    || lowerId.contains("mobiledata")
+                    || lowerId.contains("cellular_data")
+                    || lowerId.contains("cellulardata"))) {
+                return true;
+            }
+
+            if (!mobile &&
+                    (lowerId.contains("wifi")
+                    || lowerId.contains("wi_fi"))) {
+                return true;
+            }
         }
 
-        String text = getNodeText(node);
+        String value = getNodeText(node)
+                .toLowerCase(Locale.ROOT);
 
-        if (text.isEmpty()) return false;
+        if (mobile) {
 
-        String value = text.toLowerCase(Locale.ROOT);
+            return value.contains("mobile data")
+                    || value.contains("cellular data")
+                    || value.contains("mobile network")
+                    || value.contains("données mobiles")
+                    || value.contains("données cellulaires")
+                    || value.contains("بيانات الهاتف")
+                    || value.contains("بيانات الجوال")
+                    || value.contains("بيانات المحمول")
+                    || value.contains("datos móviles")
+                    || value.contains("datos celulares")
+                    || value.contains("dados móveis")
+                    || value.contains("mobilfunkdaten")
+                    || value.contains("mobiele gegevens")
+                    || value.contains("dati mobili");
+        }
 
         return value.contains("wi-fi")
                 || value.contains("wifi")
                 || value.contains("wlan")
                 || value.contains("واي فاي")
                 || value.contains("وايفاي")
-                || value.contains("لاسلكي")
-                || value.contains("sans fil")
-                || value.contains("inalambrico")
-                || value.contains("inálambrico")
-                || value.contains("drahtlos");
+                || value.contains("sans fil");
     }
 
     private String getNodeText(AccessibilityNodeInfo node) {
@@ -312,7 +413,7 @@ public class InternetAccessibilityService extends AccessibilityService {
             return !node.isChecked();
         }
 
-        if (Build.VERSION.SDK_INT >= 30) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
 
             CharSequence state = node.getStateDescription();
 
@@ -328,11 +429,11 @@ public class InternetAccessibilityService extends AccessibilityService {
                         || value.equals("desligado")
                         || value.equals("مغلق")
                         || value.equals("متوقف")
-                        || value.equals("غير مفعل");
+                        || value.equals("غير مفعل")
+                        || value.equals("desactivado");
             }
         }
 
-        // Unknown state: do not click.
         return false;
     }
 
@@ -360,31 +461,9 @@ public class InternetAccessibilityService extends AccessibilityService {
                         )
                         .build();
 
-        wifiCallback = new ConnectivityManager.NetworkCallback() {
+        wifiCallback = new ConnectivityManager.NetworkCallback() {};
 
-            @Override
-            public void onAvailable(Network network) {
-                // Network monitoring only.
-            }
-
-            @Override
-            public void onLost(Network network) {
-                // The next scheduled check evaluates connectivity.
-            }
-        };
-
-        mobileCallback = new ConnectivityManager.NetworkCallback() {
-
-            @Override
-            public void onAvailable(Network network) {
-                // Network monitoring only.
-            }
-
-            @Override
-            public void onLost(Network network) {
-                // The next scheduled check evaluates connectivity.
-            }
-        };
+        mobileCallback = new ConnectivityManager.NetworkCallback() {};
 
         try {
             connectivityManager.registerNetworkCallback(
@@ -410,13 +489,14 @@ public class InternetAccessibilityService extends AccessibilityService {
     }
 
     @Override
-    public void onAccessibilityEvent(AccessibilityEvent event) {
-        // No screen content is displayed or stored.
+    public void onAccessibilityEvent(
+            android.view.accessibility.AccessibilityEvent event) {
+        // No screen content is displayed or uploaded.
     }
 
     @Override
     public void onInterrupt() {
-        // Stop pending UI interactions when interrupted.
+
         if (handler != null) {
             handler.removeCallbacks(wifiActionTask);
         }
