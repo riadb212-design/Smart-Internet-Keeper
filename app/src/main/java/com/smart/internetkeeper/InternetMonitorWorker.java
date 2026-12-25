@@ -1,6 +1,8 @@
+
 package com.smart.internetkeeper;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -21,31 +23,63 @@ public class InternetMonitorWorker extends Worker {
     @Override
     public Result doWork() {
 
+        Context context = getApplicationContext();
+
         ConnectivityManager manager =
-                (ConnectivityManager) getApplicationContext()
-                        .getSystemService(Context.CONNECTIVITY_SERVICE);
+                (ConnectivityManager) context.getSystemService(
+                        Context.CONNECTIVITY_SERVICE);
 
         if (manager == null) {
             return Result.retry();
         }
 
-        Network network = manager.getActiveNetwork();
+        boolean wifiAvailable = false;
+        boolean mobileAvailable = false;
 
-        if (network == null) {
-            return Result.success();
+        Network[] networks = manager.getAllNetworks();
+
+        for (Network network : networks) {
+
+            NetworkCapabilities capabilities =
+                    manager.getNetworkCapabilities(network);
+
+            if (capabilities == null) {
+                continue;
+            }
+
+            boolean validated =
+                    capabilities.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && capabilities.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+
+            if (!validated) {
+                continue;
+            }
+
+            if (capabilities.hasTransport(
+                    NetworkCapabilities.TRANSPORT_WIFI)) {
+                wifiAvailable = true;
+            }
+
+            if (capabilities.hasTransport(
+                    NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                mobileAvailable = true;
+            }
         }
 
-        NetworkCapabilities capabilities =
-                manager.getNetworkCapabilities(network);
+        SharedPreferences preferences =
+                context.getSharedPreferences(
+                        "InternetKeeperSettings",
+                        Context.MODE_PRIVATE);
 
-        boolean hasInternet = capabilities != null
-                && capabilities.hasCapability(
-                        NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                && capabilities.hasCapability(
-                        NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-
-        // فحص الاتصال فقط في هذه المرحلة.
-        // لم نضف بعد أي محاولة لتغيير إعدادات الشبكة.
+        preferences.edit()
+                .putBoolean("wifi_internet_available", wifiAvailable)
+                .putBoolean("mobile_internet_available", mobileAvailable)
+                .putBoolean(
+                        "any_internet_available",
+                        wifiAvailable || mobileAvailable)
+                .apply();
 
         return Result.success();
     }
