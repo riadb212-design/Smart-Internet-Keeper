@@ -11,7 +11,6 @@ import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.Build;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -22,16 +21,14 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     private static final String PREFS = "InternetKeeperSettings";
 
-    private static final String LAST_WIFI_ATTEMPT =
-            "last_wifi_attempt";
-
-    private static final String LAST_MOBILE_ATTEMPT =
-            "last_mobile_attempt";
+    private static final String LAST_WIFI_ATTEMPT = "last_wifi_attempt";
+    private static final String LAST_MOBILE_ATTEMPT = "last_mobile_attempt";
 
     private static final long RETRY_LIMIT =
             TimeUnit.MINUTES.toMillis(15);
 
     private static final long PANEL_DELAY = 1500;
+    private static final long CLOSE_DELAY = 800;
 
     private Handler handler;
     private SharedPreferences preferences;
@@ -52,6 +49,12 @@ public class InternetAccessibilityService extends AccessibilityService {
         NONE,
         WIFI,
         MOBILE
+    }
+
+    private enum WifiState {
+        ON,
+        OFF,
+        UNKNOWN
     }
 
     private NetworkAction pendingAction = NetworkAction.NONE;
@@ -96,6 +99,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 return;
             }
 
+            // Do not change anything if internet has recovered.
             if (hasValidatedWifi() || hasValidatedMobile()) {
                 closeQuickSettings();
                 return;
@@ -103,7 +107,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             if (pendingAction == NetworkAction.WIFI) {
 
-                if (!isWifiConfirmedOff()) {
+                if (getWifiState() != WifiState.OFF) {
                     closeQuickSettings();
                     return;
                 }
@@ -120,8 +124,8 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             } else if (pendingAction == NetworkAction.MOBILE) {
 
-                // Do not attempt mobile data while Wi-Fi is OFF.
-                if (isWifiConfirmedOff()) {
+                // Mobile data is considered only when Wi-Fi is ON.
+                if (getWifiState() != WifiState.ON) {
                     closeQuickSettings();
                     return;
                 }
@@ -187,13 +191,14 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         if (waitingForQuickSettings) return;
 
-        // Preserve any working internet connection.
+        // Preserve any connection that already has internet.
         if (hasValidatedWifi() || hasValidatedMobile()) {
             return;
         }
 
-        // Wi-Fi has priority when it is confirmed OFF.
-        if (isWifiConfirmedOff()) {
+        WifiState wifiState = getWifiState();
+
+        if (wifiState == WifiState.OFF) {
 
             if (wasRecentlyAttempted(LAST_WIFI_ATTEMPT)) {
                 return;
@@ -205,24 +210,34 @@ public class InternetAccessibilityService extends AccessibilityService {
             return;
         }
 
-        // If Wi-Fi is not confirmed OFF, consider mobile data.
-        if (wasRecentlyAttempted(LAST_MOBILE_ATTEMPT)) {
-            return;
+        if (wifiState == WifiState.ON) {
+
+            if (wasRecentlyAttempted(LAST_MOBILE_ATTEMPT)) {
+                return;
+            }
+
+            saveAttempt(LAST_MOBILE_ATTEMPT);
+
+            openQuickSettings(NetworkAction.MOBILE);
         }
 
-        saveAttempt(LAST_MOBILE_ATTEMPT);
-
-        openQuickSettings(NetworkAction.MOBILE);
+        // UNKNOWN: do not perform any action.
     }
 
-    private boolean isWifiConfirmedOff() {
+    private WifiState getWifiState() {
 
-        if (wifiManager == null) return false;
+        if (wifiManager == null) {
+            return WifiState.UNKNOWN;
+        }
 
         try {
-            return !wifiManager.isWifiEnabled();
-        } catch (Exception ignored) {
-            return false;
+
+            return wifiManager.isWifiEnabled()
+                    ? WifiState.ON
+                    : WifiState.OFF;
+
+        } catch (SecurityException | RuntimeException ignored) {
+            return WifiState.UNKNOWN;
         }
     }
 
@@ -274,7 +289,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 }
             }
 
-        } catch (Exception ignored) {
+        } catch (SecurityException | RuntimeException ignored) {
         }
 
         return false;
@@ -336,7 +351,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         handler.postDelayed(
                 this::closeQuickSettings,
-                800
+                CLOSE_DELAY
         );
     }
 
@@ -461,9 +476,7 @@ public class InternetAccessibilityService extends AccessibilityService {
         StringBuilder result = new StringBuilder();
 
         CharSequence text = node.getText();
-
-        CharSequence description =
-                node.getContentDescription();
+        CharSequence description = node.getContentDescription();
 
         if (text != null) {
             result.append(text).append(" ");
@@ -487,7 +500,7 @@ public class InternetAccessibilityService extends AccessibilityService {
             return !node.isChecked();
         }
 
-        if (Build.VERSION.SDK_INT >= 30) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
 
             CharSequence state = node.getStateDescription();
 
@@ -576,9 +589,7 @@ public class InternetAccessibilityService extends AccessibilityService {
     // ------------------------------------
 
     @Override
-    public void onAccessibilityEvent(
-            AccessibilityEvent event) {
-
+    public void onAccessibilityEvent(AccessibilityEvent event) {
         // No screen content is displayed or uploaded.
     }
 
@@ -587,6 +598,10 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         if (handler != null) {
             handler.removeCallbacks(wifiActionTask);
+        }
+
+        if (waitingForQuickSettings) {
+            performGlobalAction(GLOBAL_ACTION_BACK);
         }
 
         waitingForQuickSettings = false;
@@ -602,6 +617,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             handler.removeCallbacks(monitorTask);
             handler.removeCallbacks(wifiActionTask);
+            handler.removeCallbacksAndMessages(null);
         }
 
         if (connectivityManager != null) {
