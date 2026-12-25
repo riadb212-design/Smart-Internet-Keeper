@@ -122,9 +122,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         registerNetworkMonitoring();
 
-        if (isMonitoringAllowed()) {
-            handler.post(monitorTask);
-        }
+                handler.post(monitorTask);
     }
 
     private boolean isMonitoringAllowed() {
