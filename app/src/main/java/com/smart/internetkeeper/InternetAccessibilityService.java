@@ -26,19 +26,25 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final int MAX_INTERVAL = 15;
 
     private static final long WAKE_WAIT = 1200;
-    private static final long PANEL_WAIT = 900;
-    private static final long CLICK_WAIT = 400;
+    private static final long PANEL_WAIT = 700;
+    private static final long CLICK_WAIT = 700;
 
-    private static final long WIFI_TEST_WAIT = 5000;
-    private static final long MOBILE_TEST_WAIT = 3000;
-    private static final long CONNECTION_POLL_WAIT = 500;
+    // اختبار Wi-Fi كل نصف ثانية لمدة 7 ثوانٍ.
+    private static final long WIFI_POLL_WAIT = 500;
+    private static final int WIFI_MAX_ATTEMPTS = 14;
 
-    private static final long SWITCH_RETRY_WAIT = 500;
-    private static final int SWITCH_MAX_ATTEMPTS = 6;
+    // اختبار بيانات الهاتف كل ثانية لمدة 7 ثوانٍ.
+    private static final long MOBILE_POLL_WAIT = 1000;
+    private static final int MOBILE_MAX_ATTEMPTS = 7;
+
+    // إعادة التحقق من حالة المفتاح بعد الضغط.
+    private static final long SWITCH_VERIFY_WAIT = 350;
+    private static final int SWITCH_MAX_ATTEMPTS = 3;
 
     private static final long CLOSE_WAIT = 700;
 
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Handler handler =
+            new Handler(Looper.getMainLooper());
 
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
@@ -51,17 +57,18 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private boolean panelOpenedByApp = false;
     private boolean waitingForConnection = false;
+    private boolean closingPanel = false;
 
-    private int wifiAttempts = 0;
-    private int mobileAttempts = 0;
-
-    private final Runnable monitoringRunnable = this::runMonitoring;
+    private final Runnable monitoringRunnable =
+            this::runMonitoring;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
 
-        preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        preferences = getSharedPreferences(
+                PREFS_NAME, MODE_PRIVATE);
+
         preferences.registerOnSharedPreferenceChangeListener(this);
 
         connectivityManager = (ConnectivityManager)
@@ -71,6 +78,7 @@ public class InternetAccessibilityService extends AccessibilityService
                 getSystemService(POWER_SERVICE);
 
         if (powerManager != null) {
+
             screenWakeLock = powerManager.newWakeLock(
                     PowerManager.SCREEN_BRIGHT_WAKE_LOCK
                             | PowerManager.ACQUIRE_CAUSES_WAKEUP,
@@ -94,26 +102,38 @@ public class InternetAccessibilityService extends AccessibilityService
 
     @Override
     public void onInterrupt() {
-        handler.removeCallbacks(monitoringRunnable);
+
+        handler.removeCallbacksAndMessages(null);
+
+        waitingForConnection = false;
+        closingPanel = false;
+
+        releaseScreenWakeLock();
     }
 
     @Override
     public void onSharedPreferenceChanged(
-            SharedPreferences sharedPreferences, String key) {
+            SharedPreferences sharedPreferences,
+            String key) {
 
-        if (KEY_MONITOR.equals(key) || KEY_INTERVAL.equals(key)) {
+        if (KEY_MONITOR.equals(key)
+                || KEY_INTERVAL.equals(key)) {
 
             handler.removeCallbacksAndMessages(null);
+
             releaseScreenWakeLock();
 
+            waitingForConnection = false;
+            closingPanel = false;
+
             if (isMonitoringEnabled() && serviceReady) {
-                waitingForConnection = false;
                 handler.post(monitoringRunnable);
             }
         }
     }
 
     private boolean isMonitoringEnabled() {
+
         return preferences != null
                 && preferences.getBoolean(KEY_MONITOR, false);
     }
@@ -129,17 +149,24 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
+    // =========================================
+    // مراقبة الإنترنت
+    // =========================================
+
     private void runMonitoring() {
 
         if (!serviceReady || !isMonitoringEnabled()) {
             return;
         }
 
+        if (waitingForConnection || closingPanel) {
+            return;
+        }
+
         inspectNetworks();
 
+        // إذا كان الإنترنت يعمل بالفعل فلا نفتح اللوحة.
         if (wifiHasInternet || mobileHasInternet) {
-
-            waitingForConnection = false;
 
             if (panelOpenedByApp) {
                 closeQuickSettings();
@@ -147,10 +174,6 @@ public class InternetAccessibilityService extends AccessibilityService
                 scheduleNextCheck();
             }
 
-            return;
-        }
-
-        if (waitingForConnection) {
             return;
         }
 
@@ -162,16 +185,21 @@ public class InternetAccessibilityService extends AccessibilityService
         wifiHasInternet = false;
         mobileHasInternet = false;
 
-        if (connectivityManager == null) return;
+        if (connectivityManager == null) {
+            return;
+        }
 
         try {
+
             for (Network network :
                     connectivityManager.getAllNetworks()) {
 
                 NetworkCapabilities caps =
                         connectivityManager.getNetworkCapabilities(network);
 
-                if (caps == null) continue;
+                if (caps == null) {
+                    continue;
+                }
 
                 boolean validated =
                         caps.hasCapability(
@@ -179,22 +207,33 @@ public class InternetAccessibilityService extends AccessibilityService
                         && caps.hasCapability(
                                 NetworkCapabilities.NET_CAPABILITY_VALIDATED);
 
-                if (!validated) continue;
+                if (!validated) {
+                    continue;
+                }
 
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_WIFI)) {
+
                     wifiHasInternet = true;
                 }
 
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
+
                     mobileHasInternet = true;
                 }
             }
 
         } catch (Exception ignored) {
+
             wifiHasInternet = false;
             mobileHasInternet = false;
         }
     }
+
+    // =========================================
+    // إيقاظ الشاشة وفتح Quick Settings
+    // =========================================
 
     private void wakeScreenAndOpenPanel() {
 
@@ -204,19 +243,19 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         try {
+
             screenWakeLock.acquire(40000);
 
             waitingForConnection = true;
 
-            wifiAttempts = 0;
-            mobileAttempts = 0;
-
             handler.postDelayed(() -> {
 
                 if (!isMonitoringEnabled()) {
-                    releaseScreenWakeLock();
+
                     waitingForConnection = false;
+                    releaseScreenWakeLock();
                     scheduleNextCheck();
+
                     return;
                 }
 
@@ -236,7 +275,9 @@ public class InternetAccessibilityService extends AccessibilityService
                 } else {
 
                     waitingForConnection = false;
+
                     releaseScreenWakeLock();
+
                     scheduleNextCheck();
                 }
 
@@ -245,13 +286,17 @@ public class InternetAccessibilityService extends AccessibilityService
         } catch (Exception ignored) {
 
             waitingForConnection = false;
+
             releaseScreenWakeLock();
+
             scheduleNextCheck();
         }
     }
 
-    // تشغيل Wi-Fi أولاً ثم بيانات الهاتف.
-    // يبقى الاتصالان مفعّلين أثناء اختبار Wi-Fi.
+    // =========================================
+    // المرحلة الأولى: تشغيل Wi-Fi
+    // =========================================
+
     private void applyNetworkSettings() {
 
         if (!isMonitoringEnabled()) {
@@ -259,29 +304,32 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        setSwitchState(SwitchType.WIFI, true);
+        // تشغيل Wi-Fi مباشرة بعد انتظار اللوحة.
+        ensureSwitchState(
+                SwitchType.WIFI,
+                true,
+                SWITCH_MAX_ATTEMPTS,
+                () -> {
 
-        handler.postDelayed(() -> {
+                    if (!isMonitoringEnabled()) {
+                        closeQuickSettings();
+                        return;
+                    }
 
-            if (!isMonitoringEnabled()) {
-                closeQuickSettings();
-                return;
-            }
-
-            setSwitchState(SwitchType.MOBILE, true);
-
-            wifiAttempts = 0;
-
-            handler.postDelayed(
-                    this::verifyWifiConnection,
-                    CONNECTION_POLL_WAIT
-            );
-
-        }, CLICK_WAIT);
+                    // بداية اختبار Wi-Fi بعد نصف ثانية.
+                    handler.postDelayed(
+                            () -> verifyWifiConnection(0),
+                            WIFI_POLL_WAIT
+                    );
+                }
+        );
     }
 
-    // فحص Wi-Fi كل نصف ثانية لمدة أقصاها 5 ثوانٍ.
-    private void verifyWifiConnection() {
+    // =========================================
+    // اختبار Wi-Fi كل نصف ثانية
+    // =========================================
+
+    private void verifyWifiConnection(int attempt) {
 
         if (!isMonitoringEnabled()) {
             closeQuickSettings();
@@ -292,50 +340,82 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (wifiHasInternet) {
 
-            // نجح Wi-Fi: نوقف بيانات الهاتف فقط.
-            setSwitchState(SwitchType.MOBILE, false);
-
-            handler.postDelayed(
-                    this::closeQuickSettings,
-                    CLOSE_WAIT
+            // نجح Wi-Fi: نبقيه مفعلاً ونطفئ بيانات الهاتف.
+            ensureSwitchState(
+                    SwitchType.MOBILE,
+                    false,
+                    SWITCH_MAX_ATTEMPTS,
+                    this::closeQuickSettings
             );
 
             return;
         }
 
-        wifiAttempts++;
-
-        if (wifiAttempts < 10) {
+        if (attempt + 1 < WIFI_MAX_ATTEMPTS) {
 
             handler.postDelayed(
-                    this::verifyWifiConnection,
-                    CONNECTION_POLL_WAIT
+                    () -> verifyWifiConnection(attempt + 1),
+                    WIFI_POLL_WAIT
             );
 
             return;
         }
 
-        // فشل Wi-Fi: نتركه مفعّلاً ونحتفظ ببيانات الهاتف.
-        startMobileFallback();
+        // فشل Wi-Fi بعد 7 ثوانٍ.
+        switchToMobileData();
     }
 
-    private void startMobileFallback() {
+    // =========================================
+    // الانتقال إلى بيانات الهاتف
+    // =========================================
+
+    private void switchToMobileData() {
 
         if (!isMonitoringEnabled()) {
             closeQuickSettings();
             return;
         }
 
-        mobileAttempts = 0;
+        // إطفاء Wi-Fi أولاً.
+        ensureSwitchState(
+                SwitchType.WIFI,
+                false,
+                SWITCH_MAX_ATTEMPTS,
+                () -> {
 
-        handler.postDelayed(
-                this::verifyMobileConnection,
-                CONNECTION_POLL_WAIT
+                    if (!isMonitoringEnabled()) {
+                        closeQuickSettings();
+                        return;
+                    }
+
+                    // بعد إطفاء Wi-Fi نشغل بيانات الهاتف.
+                    ensureSwitchState(
+                            SwitchType.MOBILE,
+                            true,
+                            SWITCH_MAX_ATTEMPTS,
+                            () -> {
+
+                                if (!isMonitoringEnabled()) {
+                                    closeQuickSettings();
+                                    return;
+                                }
+
+                                // بداية اختبار بيانات الهاتف بعد ثانية.
+                                handler.postDelayed(
+                                        () -> verifyMobileConnection(0),
+                                        MOBILE_POLL_WAIT
+                                );
+                            }
+                    );
+                }
         );
     }
 
-    // التحقق من بيانات الهاتف لمدة أقصاها 3 ثوانٍ.
-    private void verifyMobileConnection() {
+    // =========================================
+    // اختبار بيانات الهاتف كل ثانية
+    // =========================================
+
+    private void verifyMobileConnection(int attempt) {
 
         if (!isMonitoringEnabled()) {
             closeQuickSettings();
@@ -346,100 +426,141 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (mobileHasInternet) {
 
-            closeQuickSettings();
+            // نجحت بيانات الهاتف: نضمن إطفاء Wi-Fi.
+            ensureSwitchState(
+                    SwitchType.WIFI,
+                    false,
+                    SWITCH_MAX_ATTEMPTS,
+                    this::closeQuickSettings
+            );
+
             return;
         }
 
-        mobileAttempts++;
-
-        if (mobileAttempts < 6) {
+        if (attempt + 1 < MOBILE_MAX_ATTEMPTS) {
 
             handler.postDelayed(
-                    this::verifyMobileConnection,
-                    CONNECTION_POLL_WAIT
+                    () -> verifyMobileConnection(attempt + 1),
+                    MOBILE_POLL_WAIT
             );
 
-        } else {
-
-            // فشل الاتصالان: نترك المفتاحين مفعّلين.
-            closeQuickSettings();
+            return;
         }
+
+        // فشل الاتصال ببيانات الهاتف أيضاً.
+        closeQuickSettings();
     }
+
+    // =========================================
+    // التحكم بمفاتيح Wi-Fi وبيانات الهاتف
+    // =========================================
 
     private enum SwitchType {
         WIFI,
         MOBILE
     }
 
-    // البحث عن المفتاح ومحاولة ضبط حالته والتحقق منها.
-    private void setSwitchState(
-            SwitchType type,
-            boolean desiredState) {
+    /*
+     * لا نكتفي بإرسال أمر الضغط.
+     * نعيد قراءة حالة المفتاح بعد الضغط،
+     * ونعيد المحاولة إذا لم تتغير حالته.
+     */
 
-        trySetSwitchState(type, desiredState, 0);
-    }
-
-    private void trySetSwitchState(
+    private void ensureSwitchState(
             SwitchType type,
             boolean desiredState,
-            int attempt) {
+            int attemptsRemaining,
+            Runnable onComplete) {
 
-        if (!isMonitoringEnabled() || !panelOpenedByApp) {
+        if (!isMonitoringEnabled()) {
+            onComplete.run();
             return;
         }
+
+        Boolean currentState = getSwitchState(type);
+
+        if (currentState != null
+                && currentState == desiredState) {
+
+            onComplete.run();
+            return;
+        }
+
+        if (attemptsRemaining <= 0) {
+
+            onComplete.run();
+            return;
+        }
+
+        boolean clicked = clickNetworkSwitch(type);
+
+        handler.postDelayed(() -> {
+
+            Boolean newState = getSwitchState(type);
+
+            if (newState != null
+                    && newState == desiredState) {
+
+                onComplete.run();
+
+            } else {
+
+                ensureSwitchState(
+                        type,
+                        desiredState,
+                        attemptsRemaining - 1,
+                        onComplete
+                );
+            }
+
+        }, SWITCH_VERIFY_WAIT);
+    }
+
+    private Boolean getSwitchState(SwitchType type) {
 
         AccessibilityNodeInfo root =
                 getRootInActiveWindow();
 
         if (root == null) {
-            retrySwitchState(type, desiredState, attempt);
-            return;
+            return null;
         }
 
         AccessibilityNodeInfo target =
                 findNetworkSwitch(root, type);
 
         if (target == null || !target.isCheckable()) {
-            retrySwitchState(type, desiredState, attempt);
-            return;
+            return null;
         }
 
-        // إذا كانت الحالة صحيحة فلا نضغط مرة أخرى.
-        if (target.isChecked() == desiredState) {
-            return;
-        }
-
-        // محاولة الضغط على المفتاح أو أحد آبائه.
-        clickNodeOrParent(target);
-
-        // إعادة البحث والتحقق بعد انتظار تحديث واجهة النظام.
-        retrySwitchState(type, desiredState, attempt);
+        return target.isChecked();
     }
 
-    private void retrySwitchState(
-            SwitchType type,
-            boolean desiredState,
-            int attempt) {
+    private boolean clickNetworkSwitch(SwitchType type) {
 
-        if (attempt >= SWITCH_MAX_ATTEMPTS) {
-            return;
+        AccessibilityNodeInfo root =
+                getRootInActiveWindow();
+
+        if (root == null) {
+            return false;
         }
 
-        handler.postDelayed(
-                () -> trySetSwitchState(
-                        type,
-                        desiredState,
-                        attempt + 1
-                ),
-                SWITCH_RETRY_WAIT
-        );
+        AccessibilityNodeInfo target =
+                findNetworkSwitch(root, type);
+
+        if (target == null || !target.isCheckable()) {
+            return false;
+        }
+
+        return clickNodeOrParent(target);
     }
 
     private AccessibilityNodeInfo findNetworkSwitch(
             AccessibilityNodeInfo node,
             SwitchType type) {
 
-        if (node == null) return null;
+        if (node == null) {
+            return null;
+        }
 
         CharSequence className = node.getClassName();
 
@@ -459,13 +580,14 @@ public class InternetAccessibilityService extends AccessibilityService
             AccessibilityNodeInfo result =
                     findNetworkSwitch(node.getChild(i), type);
 
-            if (result != null) return result;
+            if (result != null) {
+                return result;
+            }
         }
 
         return null;
     }
 
-    // توحيد النصوص للتعرف على Wi-Fi مهما اختلف شكل الشرطة.
     private boolean matchesNetworkLabel(
             AccessibilityNodeInfo node,
             SwitchType type) {
@@ -480,30 +602,26 @@ public class InternetAccessibilityService extends AccessibilityService
                 : node.getContentDescription().toString();
 
         String value = (text + " " + description)
-                .toLowerCase(Locale.ROOT);
-
-        String normalized = value.replaceAll(
-                "[^\\p{L}\\p{N}]",
-                ""
-        );
+                .toLowerCase(Locale.ROOT)
+                .replace('–', '-')
+                .replace('—', '-');
 
         if (type == SwitchType.WIFI) {
 
-            return normalized.contains("wifi")
-                    || normalized.contains("وايفاي")
-                    || normalized.contains("wlan")
-                    || value.contains("شبكة لاسلكية");
+            return value.contains("wi-fi")
+                    || value.contains("wifi")
+                    || value.contains("واي فاي");
         }
 
-        return normalized.contains("mobiledata")
-                || normalized.contains("cellulardata")
-                || normalized.contains("donneesmobiles")
-                || normalized.contains("بياناتالهاتف")
-                || normalized.contains("بياناتالجوال")
-                || normalized.contains("بياناتالمحمول");
+        return value.contains("mobile data")
+                || value.contains("cellular data")
+                || value.contains("données mobiles")
+                || value.contains("donnees mobiles")
+                || value.contains("بيانات الهاتف")
+                || value.contains("بيانات الجوال")
+                || value.contains("بيانات المحمول");
     }
 
-    // إذا فشل الضغط على المفتاح نجرب العنصر الأب.
     private boolean clickNodeOrParent(
             AccessibilityNodeInfo node) {
 
@@ -513,13 +631,9 @@ public class InternetAccessibilityService extends AccessibilityService
 
             if (current.isClickable()) {
 
-                boolean clicked = current.performAction(
+                return current.performAction(
                         AccessibilityNodeInfo.ACTION_CLICK
                 );
-
-                if (clicked) {
-                    return true;
-                }
             }
 
             current = current.getParent();
@@ -528,13 +642,21 @@ public class InternetAccessibilityService extends AccessibilityService
         return false;
     }
 
+    // =========================================
+    // إغلاق لوحة الاتصال
+    // =========================================
+
     private void closeQuickSettings() {
+
+        if (closingPanel) {
+            return;
+        }
+
+        closingPanel = true;
 
         if (!panelOpenedByApp) {
 
-            waitingForConnection = false;
-            releaseScreenWakeLock();
-            scheduleNextCheck();
+            finishClosingPanel();
             return;
         }
 
@@ -543,37 +665,56 @@ public class InternetAccessibilityService extends AccessibilityService
         );
 
         if (!dismissed) {
+
             performGlobalAction(GLOBAL_ACTION_BACK);
         }
 
         handler.postDelayed(() -> {
 
             if (panelOpenedByApp) {
+
                 performGlobalAction(
                         GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
                 );
             }
 
-            panelOpenedByApp = false;
-            waitingForConnection = false;
-
-            releaseScreenWakeLock();
-            scheduleNextCheck();
+            finishClosingPanel();
 
         }, CLOSE_WAIT);
     }
 
+    private void finishClosingPanel() {
+
+        panelOpenedByApp = false;
+        waitingForConnection = false;
+        closingPanel = false;
+
+        releaseScreenWakeLock();
+
+        scheduleNextCheck();
+    }
+
+    // =========================================
+    // تحرير WakeLock
+    // =========================================
+
     private void releaseScreenWakeLock() {
 
         try {
+
             if (screenWakeLock != null
                     && screenWakeLock.isHeld()) {
 
                 screenWakeLock.release();
             }
+
         } catch (Exception ignored) {
         }
     }
+
+    // =========================================
+    // جدولة الفحص القادم
+    // =========================================
 
     private void scheduleNextCheck() {
 
@@ -588,6 +729,10 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // =========================================
+    // إنهاء الخدمة
+    // =========================================
+
     @Override
     public void onDestroy() {
 
@@ -598,6 +743,7 @@ public class InternetAccessibilityService extends AccessibilityService
         releaseScreenWakeLock();
 
         if (preferences != null) {
+
             preferences.unregisterOnSharedPreferenceChangeListener(this);
         }
 
