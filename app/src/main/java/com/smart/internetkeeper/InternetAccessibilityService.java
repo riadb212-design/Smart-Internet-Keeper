@@ -39,15 +39,16 @@ public class InternetAccessibilityService extends AccessibilityService
     private boolean desiredWifi;
     private boolean desiredMobile;
 
+    private boolean panelOpenedByApp = false;
+    private boolean waitingForConnection = false;
+
     private final Runnable monitoringRunnable = this::runMonitoring;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
 
-        preferences = getSharedPreferences(
-                PREFS_NAME, MODE_PRIVATE);
-
+        preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         preferences.registerOnSharedPreferenceChangeListener(this);
 
         connectivityManager = (ConnectivityManager)
@@ -62,7 +63,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // لا نعالج أحداثاً غير ضرورية.
+        // لا نفتح اللوحة عند وجود الإنترنت.
     }
 
     @Override
@@ -89,13 +90,8 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     private int getIntervalMinutes() {
-        int value = preferences.getInt(
-                KEY_INTERVAL, DEFAULT_INTERVAL);
-
-        return Math.max(
-                MIN_INTERVAL,
-                Math.min(MAX_INTERVAL, value)
-        );
+        int value = preferences.getInt(KEY_INTERVAL, DEFAULT_INTERVAL);
+        return Math.max(MIN_INTERVAL, Math.min(MAX_INTERVAL, value));
     }
 
     private void runMonitoring() {
@@ -105,25 +101,38 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // الأولوية لشبكة Wi-Fi إذا كانت توفر الإنترنت.
-        if (wifiHasInternet) {
-            desiredWifi = true;
-            desiredMobile = false;
-        } else if (mobileHasInternet) {
-            desiredWifi = false;
-            desiredMobile = true;
-        } else {
-            // إذا لم يوجد إنترنت، نحاول تشغيل الاتصالين.
-            desiredWifi = true;
-            desiredMobile = true;
+        // إذا كان الإنترنت متوفراً عبر أي اتصال:
+        // لا نفتح لوحة الإعدادات السريعة.
+        if (wifiHasInternet || mobileHasInternet) {
+
+            waitingForConnection = false;
+
+            if (panelOpenedByApp) {
+                closeQuickSettings();
+            } else {
+                scheduleNextCheck();
+            }
+
+            return;
         }
 
-        // فتح لوحة الإعدادات السريعة.
+        // لا نفتح اللوحة مرة أخرى أثناء انتظار نتيجة المحاولة.
+        if (waitingForConnection) {
+            scheduleNextCheck();
+            return;
+        }
+
+        desiredWifi = true;
+        desiredMobile = true;
+
         boolean opened = performGlobalAction(
                 GLOBAL_ACTION_QUICK_SETTINGS
         );
 
         if (opened) {
+            panelOpenedByApp = true;
+            waitingForConnection = true;
+
             handler.postDelayed(
                     this::applyNetworkSettings,
                     PANEL_WAIT
@@ -137,15 +146,11 @@ public class InternetAccessibilityService extends AccessibilityService
         wifiHasInternet = false;
         mobileHasInternet = false;
 
-        if (connectivityManager == null) {
-            return;
-        }
+        if (connectivityManager == null) return;
 
         try {
-            Network[] networks =
-                    connectivityManager.getAllNetworks();
+            for (Network network : connectivityManager.getAllNetworks()) {
 
-            for (Network network : networks) {
                 NetworkCapabilities caps =
                         connectivityManager.getNetworkCapabilities(network);
 
@@ -159,13 +164,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
                 if (!validated) continue;
 
-                if (caps.hasTransport(
-                        NetworkCapabilities.TRANSPORT_WIFI)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                     wifiHasInternet = true;
                 }
 
-                if (caps.hasTransport(
-                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
                     mobileHasInternet = true;
                 }
             }
@@ -183,19 +186,11 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // تغيير Wi-Fi أولاً.
-        setSwitchState(
-                SwitchType.WIFI,
-                desiredWifi
-        );
+        setSwitchState(SwitchType.WIFI, true);
 
         handler.postDelayed(() -> {
 
-            // ثم تغيير بيانات الهاتف.
-            setSwitchState(
-                    SwitchType.MOBILE,
-                    desiredMobile
-            );
+            setSwitchState(SwitchType.MOBILE, true);
 
             handler.postDelayed(
                     this::closeQuickSettings,
@@ -221,14 +216,9 @@ public class InternetAccessibilityService extends AccessibilityService
         AccessibilityNodeInfo target =
                 findNetworkSwitch(root, type);
 
-        if (target == null) return;
+        if (target == null || !target.isCheckable()) return;
 
-        if (!target.isCheckable()) return;
-
-        boolean currentState = target.isChecked();
-
-        // لا نضغط إذا كانت الحالة صحيحة بالفعل.
-        if (currentState != desiredState) {
+        if (target.isChecked() != desiredState) {
             clickNodeOrParent(target);
         }
     }
@@ -252,14 +242,10 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-
             AccessibilityNodeInfo result =
-                    findNetworkSwitch(child, type);
+                    findNetworkSwitch(node.getChild(i), type);
 
-            if (result != null) {
-                return result;
-            }
+            if (result != null) return result;
         }
 
         return null;
@@ -273,37 +259,29 @@ public class InternetAccessibilityService extends AccessibilityService
                 ? ""
                 : node.getText().toString();
 
-        String description =
-                node.getContentDescription() == null
+        String description = node.getContentDescription() == null
                 ? ""
                 : node.getContentDescription().toString();
 
         String value = (text + " " + description)
-                .toLowerCase(Locale.ROOT)
-                .replace('-', ' ')
-                .replace('_', ' ');
+                .toLowerCase(Locale.ROOT);
 
         if (type == SwitchType.WIFI) {
-            return value.contains("wi fi")
+            return value.contains("wi-fi")
                     || value.contains("wifi")
-                    || value.contains("واي فاي")
                     || value.contains("واي فاي");
         }
 
         return value.contains("mobile data")
                 || value.contains("cellular data")
-                || value.contains("mobile network")
                 || value.contains("données mobiles")
                 || value.contains("donnees mobiles")
-                || value.contains("données cellulaires")
-                || value.contains("donnees cellulaires")
                 || value.contains("بيانات الهاتف")
                 || value.contains("بيانات الجوال")
                 || value.contains("بيانات المحمول");
     }
 
-    private boolean clickNodeOrParent(
-            AccessibilityNodeInfo node) {
+    private boolean clickNodeOrParent(AccessibilityNodeInfo node) {
 
         AccessibilityNodeInfo current = node;
 
@@ -323,27 +301,31 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private void closeQuickSettings() {
 
-        // إغلاق لوحة الإعدادات السريعة.
-        performGlobalAction(GLOBAL_ACTION_BACK);
+        if (panelOpenedByApp) {
+            performGlobalAction(GLOBAL_ACTION_BACK);
+            panelOpenedByApp = false;
+        }
+
+        waitingForConnection = false;
 
         scheduleNextCheck();
     }
 
     private void scheduleNextCheck() {
+
         handler.removeCallbacks(monitoringRunnable);
 
         if (serviceReady && isMonitoringEnabled()) {
-            long delay = getIntervalMinutes() * 60L * 1000L;
-
             handler.postDelayed(
                     monitoringRunnable,
-                    delay
+                    getIntervalMinutes() * 60L * 1000L
             );
         }
     }
 
     @Override
     public void onDestroy() {
+
         serviceReady = false;
 
         handler.removeCallbacksAndMessages(null);
