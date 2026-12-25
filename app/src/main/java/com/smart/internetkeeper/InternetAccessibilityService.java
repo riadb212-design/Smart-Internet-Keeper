@@ -2,7 +2,6 @@
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
-import android.app.KeyguardManager;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -26,20 +25,20 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final int MIN_INTERVAL = 1;
     private static final int MAX_INTERVAL = 15;
 
+    private static final long WAKE_WAIT = 1200;
     private static final long PANEL_WAIT = 900;
-    private static final long CLICK_WAIT = 500;
+    private static final long CLICK_WAIT = 600;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
     private PowerManager powerManager;
-    private KeyguardManager keyguardManager;
+    private PowerManager.WakeLock screenWakeLock;
 
     private boolean serviceReady = false;
     private boolean wifiHasInternet = false;
     private boolean mobileHasInternet = false;
-
     private boolean panelOpenedByApp = false;
     private boolean waitingForConnection = false;
 
@@ -58,8 +57,15 @@ public class InternetAccessibilityService extends AccessibilityService
         powerManager = (PowerManager)
                 getSystemService(POWER_SERVICE);
 
-        keyguardManager = (KeyguardManager)
-                getSystemService(KEYGUARD_SERVICE);
+        if (powerManager != null) {
+            screenWakeLock = powerManager.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                            | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "SmartInternetKeeper:ScreenWake"
+            );
+
+            screenWakeLock.setReferenceCounted(false);
+        }
 
         serviceReady = true;
 
@@ -70,7 +76,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // لا ننفذ أي ضغط من أحداث الشاشة أو القفل.
+        // لا نعالج أحداثاً غير ضرورية.
     }
 
     @Override
@@ -84,8 +90,10 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (KEY_MONITOR.equals(key) || KEY_INTERVAL.equals(key)) {
             handler.removeCallbacksAndMessages(null);
+            releaseScreenWakeLock();
 
             if (isMonitoringEnabled() && serviceReady) {
+                waitingForConnection = false;
                 handler.post(monitoringRunnable);
             }
         }
@@ -99,19 +107,7 @@ public class InternetAccessibilityService extends AccessibilityService
     private int getIntervalMinutes() {
         int value = preferences.getInt(KEY_INTERVAL, DEFAULT_INTERVAL);
 
-        return Math.max(
-                MIN_INTERVAL,
-                Math.min(MAX_INTERVAL, value)
-        );
-    }
-
-    private boolean isScreenUnlockedAndInteractive() {
-        if (powerManager == null || keyguardManager == null) {
-            return false;
-        }
-
-        return powerManager.isInteractive()
-                && !keyguardManager.isKeyguardLocked();
+        return Math.max(MIN_INTERVAL, Math.min(MAX_INTERVAL, value));
     }
 
     private void runMonitoring() {
@@ -122,7 +118,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // إذا توفر الإنترنت، لا نفتح لوحة الاتصال.
+        // الإنترنت موجود: لا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -136,34 +132,12 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // لا نحاول فتح اللوحة أثناء إطفاء الشاشة أو قفل الهاتف.
-        if (!isScreenUnlockedAndInteractive()) {
-            scheduleNextCheck();
-            return;
-        }
-
         if (waitingForConnection) {
-            scheduleNextCheck();
             return;
         }
 
-        // لا يوجد إنترنت والشاشة مفتوحة والهاتف غير مقفل.
-        boolean opened = performGlobalAction(
-                GLOBAL_ACTION_QUICK_SETTINGS
-        );
-
-        if (opened) {
-            panelOpenedByApp = true;
-            waitingForConnection = true;
-
-            handler.postDelayed(
-                    this::applyNetworkSettings,
-                    PANEL_WAIT
-            );
-
-        } else {
-            scheduleNextCheck();
-        }
+        // لا يوجد إنترنت: نحاول إيقاظ الشاشة.
+        wakeScreenAndOpenPanel();
     }
 
     private void inspectNetworks() {
@@ -189,13 +163,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
                 if (!validated) continue;
 
-                if (caps.hasTransport(
-                        NetworkCapabilities.TRANSPORT_WIFI)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                     wifiHasInternet = true;
                 }
 
-                if (caps.hasTransport(
-                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
                     mobileHasInternet = true;
                 }
             }
@@ -206,10 +178,58 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    private void wakeScreenAndOpenPanel() {
+
+        if (screenWakeLock == null) {
+            scheduleNextCheck();
+            return;
+        }
+
+        try {
+            // إيقاظ الشاشة مؤقتاً دون فتح قفل الهاتف.
+            screenWakeLock.acquire(20000);
+
+            waitingForConnection = true;
+
+            handler.postDelayed(() -> {
+
+                if (!isMonitoringEnabled()) {
+                    releaseScreenWakeLock();
+                    waitingForConnection = false;
+                    scheduleNextCheck();
+                    return;
+                }
+
+                boolean opened = performGlobalAction(
+                        GLOBAL_ACTION_QUICK_SETTINGS
+                );
+
+                if (opened) {
+                    panelOpenedByApp = true;
+
+                    handler.postDelayed(
+                            this::applyNetworkSettings,
+                            PANEL_WAIT
+                    );
+
+                } else {
+                    waitingForConnection = false;
+                    releaseScreenWakeLock();
+                    scheduleNextCheck();
+                }
+
+            }, WAKE_WAIT);
+
+        } catch (Exception ignored) {
+            waitingForConnection = false;
+            releaseScreenWakeLock();
+            scheduleNextCheck();
+        }
+    }
+
     private void applyNetworkSettings() {
 
-        if (!isMonitoringEnabled()
-                || !isScreenUnlockedAndInteractive()) {
+        if (!isMonitoringEnabled()) {
             closeQuickSettings();
             return;
         }
@@ -218,7 +238,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         handler.postDelayed(() -> {
 
-            if (!isScreenUnlockedAndInteractive()) {
+            if (!isMonitoringEnabled()) {
                 closeQuickSettings();
                 return;
             }
@@ -343,7 +363,20 @@ public class InternetAccessibilityService extends AccessibilityService
 
         waitingForConnection = false;
 
+        // تحرير قفل إيقاظ الشاشة.
+        releaseScreenWakeLock();
+
         scheduleNextCheck();
+    }
+
+    private void releaseScreenWakeLock() {
+
+        try {
+            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                screenWakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private void scheduleNextCheck() {
@@ -364,6 +397,8 @@ public class InternetAccessibilityService extends AccessibilityService
         serviceReady = false;
 
         handler.removeCallbacksAndMessages(null);
+
+        releaseScreenWakeLock();
 
         if (preferences != null) {
             preferences.unregisterOnSharedPreferenceChangeListener(this);
