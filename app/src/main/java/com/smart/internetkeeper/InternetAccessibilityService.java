@@ -28,6 +28,11 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long WAKE_WAIT = 1200;
     private static final long PANEL_WAIT = 900;
     private static final long CLICK_WAIT = 600;
+
+    // مدة انتظار التحقق من الإنترنت عبر كل اتصال.
+    private static final long WIFI_TEST_WAIT = 8000;
+    private static final long MOBILE_TEST_WAIT = 8000;
+
     private static final long CLOSE_WAIT = 700;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -124,7 +129,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // إذا توفر الإنترنت لا نفتح لوحة الاتصال.
+        // إذا كان الإنترنت يعمل بالفعل فلا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -142,7 +147,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // لا يوجد إنترنت: نحاول إيقاظ الشاشة.
+        // لا يوجد إنترنت: نبدأ بمحاولة Wi-Fi.
         wakeScreenAndOpenPanel();
     }
 
@@ -170,13 +175,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
                 if (!validated) continue;
 
-                if (caps.hasTransport(
-                        NetworkCapabilities.TRANSPORT_WIFI)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                     wifiHasInternet = true;
                 }
 
-                if (caps.hasTransport(
-                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
                     mobileHasInternet = true;
                 }
             }
@@ -195,7 +198,8 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         try {
-            screenWakeLock.acquire(20000);
+            // مدة أطول لتغطية مرحلتي اختبار Wi-Fi وبيانات الهاتف.
+            screenWakeLock.acquire(40000);
 
             waitingForConnection = true;
 
@@ -235,6 +239,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // المرحلة الأولى: تشغيل Wi-Fi فقط.
     private void applyNetworkSettings() {
 
         if (!isMonitoringEnabled()) {
@@ -244,21 +249,78 @@ public class InternetAccessibilityService extends AccessibilityService
 
         setSwitchState(SwitchType.WIFI, true);
 
-        handler.postDelayed(() -> {
+        // ننتظر حتى نحصل على نتيجة حقيقية لاتصال Wi-Fi.
+        handler.postDelayed(
+                this::verifyWifiConnection,
+                WIFI_TEST_WAIT
+        );
+    }
 
-            if (!isMonitoringEnabled()) {
-                closeQuickSettings();
-                return;
-            }
+    // التحقق من نجاح الإنترنت عبر Wi-Fi.
+    private void verifyWifiConnection() {
 
-            setSwitchState(SwitchType.MOBILE, true);
+        if (!isMonitoringEnabled()) {
+            closeQuickSettings();
+            return;
+        }
+
+        inspectNetworks();
+
+        if (wifiHasInternet) {
+
+            // نجح Wi-Fi: نوقف بيانات الهاتف.
+            setSwitchState(SwitchType.MOBILE, false);
 
             handler.postDelayed(
                     this::closeQuickSettings,
                     CLICK_WAIT
             );
 
-        }, CLICK_WAIT);
+        } else {
+
+            // فشل Wi-Fi: نوقفه قبل الانتقال لبيانات الهاتف.
+            setSwitchState(SwitchType.WIFI, false);
+
+            handler.postDelayed(() -> {
+
+                if (!isMonitoringEnabled()) {
+                    closeQuickSettings();
+                    return;
+                }
+
+                // المرحلة الثانية: تشغيل بيانات الهاتف.
+                setSwitchState(SwitchType.MOBILE, true);
+
+                handler.postDelayed(
+                        this::verifyMobileConnection,
+                        MOBILE_TEST_WAIT
+                );
+
+            }, CLICK_WAIT);
+        }
+    }
+
+    // التحقق من نجاح الإنترنت عبر بيانات الهاتف.
+    private void verifyMobileConnection() {
+
+        if (!isMonitoringEnabled()) {
+            closeQuickSettings();
+            return;
+        }
+
+        inspectNetworks();
+
+        if (mobileHasInternet) {
+            // نجحت بيانات الهاتف، وWi-Fi متوقف.
+            setSwitchState(SwitchType.WIFI, false);
+        }
+
+        // سواء نجح الاتصال أو فشل، نغلق اللوحة
+        // وتكون المحاولة التالية في موعد الفحص القادم.
+        handler.postDelayed(
+                this::closeQuickSettings,
+                CLICK_WAIT
+        );
     }
 
     private enum SwitchType {
@@ -374,12 +436,10 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // المحاولة الأولى: أمر إغلاق لوحة الإعدادات السريعة.
         boolean dismissed = performGlobalAction(
                 GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
         );
 
-        // المحاولة الاحتياطية.
         if (!dismissed) {
             performGlobalAction(GLOBAL_ACTION_BACK);
         }
