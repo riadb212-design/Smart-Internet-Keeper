@@ -9,9 +9,9 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.Build;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -60,29 +60,9 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     private NetworkAction pendingAction = NetworkAction.NONE;
 
-    // React immediately when the user changes the interval.
-    private final SharedPreferences.OnSharedPreferenceChangeListener
-            preferenceListener = (sharedPreferences, key) -> {
-
-        if ("interval_minutes".equals(key)
-                && handler != null
-                && running) {
-
-            handler.removeCallbacks(monitorTask);
-            handler.post(monitorTask);
-        }
-
-        if ("monitor_enabled".equals(key)
-                && handler != null
-                && running) {
-
-            handler.removeCallbacks(monitorTask);
-
-            if (isMonitoringAllowed()) {
-                handler.post(monitorTask);
-            }
-        }
-    };
+    // ------------------------------------
+    // Monitoring task
+    // ------------------------------------
 
     private final Runnable monitorTask = new Runnable() {
         @Override
@@ -98,7 +78,6 @@ public class InternetAccessibilityService extends AccessibilityService {
                     "interval_minutes", 1
             );
 
-            // Keep the selected interval between 1 and 15 minutes.
             minutes = Math.max(1, Math.min(15, minutes));
 
             handler.postDelayed(
@@ -107,6 +86,38 @@ public class InternetAccessibilityService extends AccessibilityService {
             );
         }
     };
+
+    // ------------------------------------
+    // Preference changes
+    // ------------------------------------
+
+    private final SharedPreferences.OnSharedPreferenceChangeListener
+            preferenceListener = (sharedPreferences, key) -> {
+
+        if (handler == null || !running) return;
+
+        if ("interval_minutes".equals(key)) {
+
+            handler.removeCallbacks(monitorTask);
+
+            if (isMonitoringAllowed()) {
+                handler.post(monitorTask);
+            }
+        }
+
+        if ("monitor_enabled".equals(key)) {
+
+            handler.removeCallbacks(monitorTask);
+
+            if (isMonitoringAllowed()) {
+                handler.post(monitorTask);
+            }
+        }
+    };
+
+    // ------------------------------------
+    // Quick Settings action
+    // ------------------------------------
 
     private final Runnable wifiActionTask = new Runnable() {
         @Override
@@ -125,7 +136,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 return;
             }
 
-            // Do not change network controls if internet has recovered.
+            // Preserve any working internet connection.
             if (hasValidatedWifi() || hasValidatedMobile()) {
                 closeQuickSettings();
                 return;
@@ -170,6 +181,10 @@ public class InternetAccessibilityService extends AccessibilityService {
             closeQuickSettingsDelayed();
         }
     };
+
+    // ------------------------------------
+    // Service connection
+    // ------------------------------------
 
     @Override
     protected void onServiceConnected() {
@@ -221,7 +236,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         if (waitingForQuickSettings) return;
 
-        // Preserve any working internet connection.
+        // Preserve any connection that already has internet.
         if (hasValidatedWifi() || hasValidatedMobile()) {
             return;
         }
@@ -634,7 +649,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // No screen content is displayed or uploaded.
+        // Screen content is not displayed or uploaded.
     }
 
     @Override
