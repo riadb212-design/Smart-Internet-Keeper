@@ -9,7 +9,9 @@ import android.widget.*;
 
 import androidx.work.Constraints;
 import androidx.work.ExistingPeriodicWorkPolicy;
+import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
@@ -24,20 +26,23 @@ public class MainActivity extends Activity {
     private SharedPreferences preferences;
 
     private final String[] intervals = {
-        "15 minutes",
-        "30 minutes",
-        "1 hour",
-        "2 hours",
-        "6 hours",
-        "12 hours"
+            "15 minutes",
+            "30 minutes",
+            "1 hour",
+            "2 hours",
+            "6 hours",
+            "12 hours"
     };
 
     private final int[] intervalValues = {
-        15, 30, 60, 120, 360, 720
+            15, 30, 60, 120, 360, 720
     };
 
     private static final String WORK_NAME =
             "SmartInternetMonitoring";
+
+    private static final String INITIAL_CHECK_NAME =
+            "SmartInternetInitialCheck";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -112,6 +117,7 @@ public class MainActivity extends Activity {
 
         monitorSwitch.setOnCheckedChangeListener(
                 (button, isEnabled) -> {
+
                     preferences.edit()
                             .putBoolean("monitor_enabled", isEnabled)
                             .apply();
@@ -119,8 +125,7 @@ public class MainActivity extends Activity {
                     if (isEnabled) {
                         scheduleMonitoring();
                     } else {
-                        WorkManager.getInstance(this)
-                                .cancelUniqueWork(WORK_NAME);
+                        stopMonitoring();
                     }
 
                     updateStatus(isEnabled);
@@ -168,28 +173,55 @@ public class MainActivity extends Activity {
                 "interval_minutes", 15
         );
 
-        Constraints constraints = new Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
-                .build();
+        Constraints constraints =
+                new Constraints.Builder()
+                        .setRequiredNetworkType(
+                                NetworkType.NOT_REQUIRED
+                        )
+                        .build();
 
-        PeriodicWorkRequest request =
+        PeriodicWorkRequest periodicRequest =
                 new PeriodicWorkRequest.Builder(
                         InternetMonitorWorker.class,
                         minutes,
                         TimeUnit.MINUTES
                 )
-                .setConstraints(constraints)
-                .build();
+                        .setConstraints(constraints)
+                        .build();
 
         WorkManager.getInstance(this)
                 .enqueueUniquePeriodicWork(
                         WORK_NAME,
                         ExistingPeriodicWorkPolicy.UPDATE,
-                        request
+                        periodicRequest
+                );
+
+        OneTimeWorkRequest initialCheck =
+                new OneTimeWorkRequest.Builder(
+                        InternetMonitorWorker.class
+                )
+                        .setConstraints(constraints)
+                        .build();
+
+        WorkManager.getInstance(this)
+                .enqueueUniqueWork(
+                        INITIAL_CHECK_NAME,
+                        ExistingWorkPolicy.REPLACE,
+                        initialCheck
                 );
     }
 
+    private void stopMonitoring() {
+
+        WorkManager.getInstance(this)
+                .cancelUniqueWork(WORK_NAME);
+
+        WorkManager.getInstance(this)
+                .cancelUniqueWork(INITIAL_CHECK_NAME);
+    }
+
     private void updateStatus(boolean enabled) {
+
         statusText.setText(
                 enabled
                         ? "Monitoring is ON"
