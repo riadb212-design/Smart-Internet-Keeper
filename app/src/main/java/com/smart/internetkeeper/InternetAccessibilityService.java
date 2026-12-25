@@ -28,6 +28,7 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long WAKE_WAIT = 1200;
     private static final long PANEL_WAIT = 900;
     private static final long CLICK_WAIT = 600;
+    private static final long CLOSE_WAIT = 700;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -39,6 +40,7 @@ public class InternetAccessibilityService extends AccessibilityService
     private boolean serviceReady = false;
     private boolean wifiHasInternet = false;
     private boolean mobileHasInternet = false;
+
     private boolean panelOpenedByApp = false;
     private boolean waitingForConnection = false;
 
@@ -105,9 +107,13 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     private int getIntervalMinutes() {
-        int value = preferences.getInt(KEY_INTERVAL, DEFAULT_INTERVAL);
+        int value = preferences.getInt(
+                KEY_INTERVAL, DEFAULT_INTERVAL);
 
-        return Math.max(MIN_INTERVAL, Math.min(MAX_INTERVAL, value));
+        return Math.max(
+                MIN_INTERVAL,
+                Math.min(MAX_INTERVAL, value)
+        );
     }
 
     private void runMonitoring() {
@@ -118,7 +124,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // الإنترنت موجود: لا نفتح لوحة الاتصال.
+        // إذا توفر الإنترنت لا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -148,7 +154,8 @@ public class InternetAccessibilityService extends AccessibilityService
         if (connectivityManager == null) return;
 
         try {
-            for (Network network : connectivityManager.getAllNetworks()) {
+            for (Network network :
+                    connectivityManager.getAllNetworks()) {
 
                 NetworkCapabilities caps =
                         connectivityManager.getNetworkCapabilities(network);
@@ -163,11 +170,13 @@ public class InternetAccessibilityService extends AccessibilityService
 
                 if (!validated) continue;
 
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_WIFI)) {
                     wifiHasInternet = true;
                 }
 
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
                     mobileHasInternet = true;
                 }
             }
@@ -186,7 +195,6 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         try {
-            // إيقاظ الشاشة مؤقتاً دون فتح قفل الهاتف.
             screenWakeLock.acquire(20000);
 
             waitingForConnection = true;
@@ -262,7 +270,8 @@ public class InternetAccessibilityService extends AccessibilityService
             SwitchType type,
             boolean desiredState) {
 
-        AccessibilityNodeInfo root = getRootInActiveWindow();
+        AccessibilityNodeInfo root =
+                getRootInActiveWindow();
 
         if (root == null) return;
 
@@ -287,7 +296,8 @@ public class InternetAccessibilityService extends AccessibilityService
         boolean isSwitch =
                 node.isCheckable()
                 || (className != null
-                && className.toString().toLowerCase(Locale.ROOT)
+                && className.toString()
+                .toLowerCase(Locale.ROOT)
                 .contains("switch"));
 
         if (isSwitch && matchesNetworkLabel(node, type)) {
@@ -336,7 +346,8 @@ public class InternetAccessibilityService extends AccessibilityService
                 || value.contains("بيانات المحمول");
     }
 
-    private boolean clickNodeOrParent(AccessibilityNodeInfo node) {
+    private boolean clickNodeOrParent(
+            AccessibilityNodeInfo node) {
 
         AccessibilityNodeInfo current = node;
 
@@ -356,23 +367,46 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private void closeQuickSettings() {
 
-        if (panelOpenedByApp) {
-            performGlobalAction(GLOBAL_ACTION_BACK);
-            panelOpenedByApp = false;
+        if (!panelOpenedByApp) {
+            waitingForConnection = false;
+            releaseScreenWakeLock();
+            scheduleNextCheck();
+            return;
         }
 
-        waitingForConnection = false;
+        // المحاولة الأولى: أمر إغلاق لوحة الإعدادات السريعة.
+        boolean dismissed = performGlobalAction(
+                GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
+        );
 
-        // تحرير قفل إيقاظ الشاشة.
-        releaseScreenWakeLock();
+        // المحاولة الاحتياطية.
+        if (!dismissed) {
+            performGlobalAction(GLOBAL_ACTION_BACK);
+        }
 
-        scheduleNextCheck();
+        handler.postDelayed(() -> {
+
+            if (panelOpenedByApp) {
+                performGlobalAction(
+                        GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
+                );
+            }
+
+            panelOpenedByApp = false;
+            waitingForConnection = false;
+
+            releaseScreenWakeLock();
+            scheduleNextCheck();
+
+        }, CLOSE_WAIT);
     }
 
     private void releaseScreenWakeLock() {
 
         try {
-            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+            if (screenWakeLock != null
+                    && screenWakeLock.isHeld()) {
+
                 screenWakeLock.release();
             }
         } catch (Exception ignored) {
@@ -384,6 +418,7 @@ public class InternetAccessibilityService extends AccessibilityService
         handler.removeCallbacks(monitoringRunnable);
 
         if (serviceReady && isMonitoringEnabled()) {
+
             handler.postDelayed(
                     monitoringRunnable,
                     getIntervalMinutes() * 60L * 1000L
