@@ -33,6 +33,9 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long MOBILE_TEST_WAIT = 3000;
     private static final long CONNECTION_POLL_WAIT = 500;
 
+    private static final long SWITCH_RETRY_WAIT = 500;
+    private static final int SWITCH_MAX_ATTEMPTS = 6;
+
     private static final long CLOSE_WAIT = 700;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -134,7 +137,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // إذا كان الإنترنت يعمل بالفعل فلا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -248,7 +250,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
-    // تشغيل بيانات الهاتف عند الحاجة ثم تشغيل Wi-Fi.
+    // تشغيل Wi-Fi أولاً ثم بيانات الهاتف.
     // يبقى الاتصالان مفعّلين أثناء اختبار Wi-Fi.
     private void applyNetworkSettings() {
 
@@ -257,7 +259,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        setSwitchState(SwitchType.MOBILE, true);
+        setSwitchState(SwitchType.WIFI, true);
 
         handler.postDelayed(() -> {
 
@@ -266,7 +268,7 @@ public class InternetAccessibilityService extends AccessibilityService
                 return;
             }
 
-            setSwitchState(SwitchType.WIFI, true);
+            setSwitchState(SwitchType.MOBILE, true);
 
             wifiAttempts = 0;
 
@@ -317,7 +319,6 @@ public class InternetAccessibilityService extends AccessibilityService
         startMobileFallback();
     }
 
-    // بيانات الهاتف تبقى مفعّلة مع Wi-Fi.
     private void startMobileFallback() {
 
         if (!isMonitoringEnabled()) {
@@ -345,7 +346,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (mobileHasInternet) {
 
-            // بيانات الهاتف تعمل، وWi-Fi يبقى مفعّلاً أيضاً.
             closeQuickSettings();
             return;
         }
@@ -361,8 +361,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         } else {
 
-            // فشل الاتصالان: نترك المفتاحين مفعّلين
-            // وننتظر موعد الفحص القادم.
+            // فشل الاتصالان: نترك المفتاحين مفعّلين.
             closeQuickSettings();
         }
     }
@@ -372,23 +371,68 @@ public class InternetAccessibilityService extends AccessibilityService
         MOBILE
     }
 
+    // البحث عن المفتاح ومحاولة ضبط حالته والتحقق منها.
     private void setSwitchState(
             SwitchType type,
             boolean desiredState) {
 
+        trySetSwitchState(type, desiredState, 0);
+    }
+
+    private void trySetSwitchState(
+            SwitchType type,
+            boolean desiredState,
+            int attempt) {
+
+        if (!isMonitoringEnabled() || !panelOpenedByApp) {
+            return;
+        }
+
         AccessibilityNodeInfo root =
                 getRootInActiveWindow();
 
-        if (root == null) return;
+        if (root == null) {
+            retrySwitchState(type, desiredState, attempt);
+            return;
+        }
 
         AccessibilityNodeInfo target =
                 findNetworkSwitch(root, type);
 
-        if (target == null || !target.isCheckable()) return;
-
-        if (target.isChecked() != desiredState) {
-            clickNodeOrParent(target);
+        if (target == null || !target.isCheckable()) {
+            retrySwitchState(type, desiredState, attempt);
+            return;
         }
+
+        // إذا كانت الحالة صحيحة فلا نضغط مرة أخرى.
+        if (target.isChecked() == desiredState) {
+            return;
+        }
+
+        // محاولة الضغط على المفتاح أو أحد آبائه.
+        clickNodeOrParent(target);
+
+        // إعادة البحث والتحقق بعد انتظار تحديث واجهة النظام.
+        retrySwitchState(type, desiredState, attempt);
+    }
+
+    private void retrySwitchState(
+            SwitchType type,
+            boolean desiredState,
+            int attempt) {
+
+        if (attempt >= SWITCH_MAX_ATTEMPTS) {
+            return;
+        }
+
+        handler.postDelayed(
+                () -> trySetSwitchState(
+                        type,
+                        desiredState,
+                        attempt + 1
+                ),
+                SWITCH_RETRY_WAIT
+        );
     }
 
     private AccessibilityNodeInfo findNetworkSwitch(
@@ -421,6 +465,7 @@ public class InternetAccessibilityService extends AccessibilityService
         return null;
     }
 
+    // توحيد النصوص للتعرف على Wi-Fi مهما اختلف شكل الشرطة.
     private boolean matchesNetworkLabel(
             AccessibilityNodeInfo node,
             SwitchType type) {
@@ -437,21 +482,28 @@ public class InternetAccessibilityService extends AccessibilityService
         String value = (text + " " + description)
                 .toLowerCase(Locale.ROOT);
 
+        String normalized = value.replaceAll(
+                "[^\\p{L}\\p{N}]",
+                ""
+        );
+
         if (type == SwitchType.WIFI) {
-            return value.contains("wi-fi")
-                    || value.contains("wifi")
-                    || value.contains("واي فاي");
+
+            return normalized.contains("wifi")
+                    || normalized.contains("وايفاي")
+                    || normalized.contains("wlan")
+                    || value.contains("شبكة لاسلكية");
         }
 
-        return value.contains("mobile data")
-                || value.contains("cellular data")
-                || value.contains("données mobiles")
-                || value.contains("donnees mobiles")
-                || value.contains("بيانات الهاتف")
-                || value.contains("بيانات الجوال")
-                || value.contains("بيانات المحمول");
+        return normalized.contains("mobiledata")
+                || normalized.contains("cellulardata")
+                || normalized.contains("donneesmobiles")
+                || normalized.contains("بياناتالهاتف")
+                || normalized.contains("بياناتالجوال")
+                || normalized.contains("بياناتالمحمول");
     }
 
+    // إذا فشل الضغط على المفتاح نجرب العنصر الأب.
     private boolean clickNodeOrParent(
             AccessibilityNodeInfo node) {
 
@@ -460,9 +512,14 @@ public class InternetAccessibilityService extends AccessibilityService
         for (int i = 0; i < 5 && current != null; i++) {
 
             if (current.isClickable()) {
-                return current.performAction(
+
+                boolean clicked = current.performAction(
                         AccessibilityNodeInfo.ACTION_CLICK
                 );
+
+                if (clicked) {
+                    return true;
+                }
             }
 
             current = current.getParent();
