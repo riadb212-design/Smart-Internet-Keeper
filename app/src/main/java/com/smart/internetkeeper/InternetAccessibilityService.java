@@ -2,12 +2,14 @@
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.KeyguardManager;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityEvent;
 
@@ -31,13 +33,12 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
+    private PowerManager powerManager;
+    private KeyguardManager keyguardManager;
 
     private boolean serviceReady = false;
     private boolean wifiHasInternet = false;
     private boolean mobileHasInternet = false;
-
-    private boolean desiredWifi;
-    private boolean desiredMobile;
 
     private boolean panelOpenedByApp = false;
     private boolean waitingForConnection = false;
@@ -54,6 +55,12 @@ public class InternetAccessibilityService extends AccessibilityService
         connectivityManager = (ConnectivityManager)
                 getSystemService(CONNECTIVITY_SERVICE);
 
+        powerManager = (PowerManager)
+                getSystemService(POWER_SERVICE);
+
+        keyguardManager = (KeyguardManager)
+                getSystemService(KEYGUARD_SERVICE);
+
         serviceReady = true;
 
         if (isMonitoringEnabled()) {
@@ -63,7 +70,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // لا نفتح اللوحة عند وجود الإنترنت.
+        // لا ننفذ أي ضغط من أحداث الشاشة أو القفل.
     }
 
     @Override
@@ -91,18 +98,31 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private int getIntervalMinutes() {
         int value = preferences.getInt(KEY_INTERVAL, DEFAULT_INTERVAL);
-        return Math.max(MIN_INTERVAL, Math.min(MAX_INTERVAL, value));
+
+        return Math.max(
+                MIN_INTERVAL,
+                Math.min(MAX_INTERVAL, value)
+        );
+    }
+
+    private boolean isScreenUnlockedAndInteractive() {
+        if (powerManager == null || keyguardManager == null) {
+            return false;
+        }
+
+        return powerManager.isInteractive()
+                && !keyguardManager.isKeyguardLocked();
     }
 
     private void runMonitoring() {
+
         if (!serviceReady || !isMonitoringEnabled()) {
             return;
         }
 
         inspectNetworks();
 
-        // إذا كان الإنترنت متوفراً عبر أي اتصال:
-        // لا نفتح لوحة الإعدادات السريعة.
+        // إذا توفر الإنترنت، لا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -116,15 +136,18 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // لا نفتح اللوحة مرة أخرى أثناء انتظار نتيجة المحاولة.
+        // لا نحاول فتح اللوحة أثناء إطفاء الشاشة أو قفل الهاتف.
+        if (!isScreenUnlockedAndInteractive()) {
+            scheduleNextCheck();
+            return;
+        }
+
         if (waitingForConnection) {
             scheduleNextCheck();
             return;
         }
 
-        desiredWifi = true;
-        desiredMobile = true;
-
+        // لا يوجد إنترنت والشاشة مفتوحة والهاتف غير مقفل.
         boolean opened = performGlobalAction(
                 GLOBAL_ACTION_QUICK_SETTINGS
         );
@@ -137,12 +160,14 @@ public class InternetAccessibilityService extends AccessibilityService
                     this::applyNetworkSettings,
                     PANEL_WAIT
             );
+
         } else {
             scheduleNextCheck();
         }
     }
 
     private void inspectNetworks() {
+
         wifiHasInternet = false;
         mobileHasInternet = false;
 
@@ -164,11 +189,13 @@ public class InternetAccessibilityService extends AccessibilityService
 
                 if (!validated) continue;
 
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_WIFI)) {
                     wifiHasInternet = true;
                 }
 
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR)) {
                     mobileHasInternet = true;
                 }
             }
@@ -181,7 +208,8 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private void applyNetworkSettings() {
 
-        if (!isMonitoringEnabled()) {
+        if (!isMonitoringEnabled()
+                || !isScreenUnlockedAndInteractive()) {
             closeQuickSettings();
             return;
         }
@@ -189,6 +217,11 @@ public class InternetAccessibilityService extends AccessibilityService
         setSwitchState(SwitchType.WIFI, true);
 
         handler.postDelayed(() -> {
+
+            if (!isScreenUnlockedAndInteractive()) {
+                closeQuickSettings();
+                return;
+            }
 
             setSwitchState(SwitchType.MOBILE, true);
 
@@ -242,6 +275,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {
+
             AccessibilityNodeInfo result =
                     findNetworkSwitch(node.getChild(i), type);
 
@@ -259,7 +293,8 @@ public class InternetAccessibilityService extends AccessibilityService
                 ? ""
                 : node.getText().toString();
 
-        String description = node.getContentDescription() == null
+        String description =
+                node.getContentDescription() == null
                 ? ""
                 : node.getContentDescription().toString();
 
