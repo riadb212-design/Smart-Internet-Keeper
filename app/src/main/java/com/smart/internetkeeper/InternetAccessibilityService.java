@@ -111,9 +111,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 AccessibilityNodeInfo wifiNode =
                         findNetworkToggle(root, false);
 
-                if (wifiNode != null
-                        && isExplicitlyOff(wifiNode)
-                        && wifiNode.isClickable()) {
+                if (wifiNode != null && wifiNode.isClickable()) {
 
                     wifiNode.performAction(
                             AccessibilityNodeInfo.ACTION_CLICK
@@ -131,9 +129,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 AccessibilityNodeInfo mobileNode =
                         findNetworkToggle(root, true);
 
-                if (mobileNode != null
-                        && isExplicitlyOff(mobileNode)
-                        && mobileNode.isClickable()) {
+                if (mobileNode != null && mobileNode.isClickable()) {
 
                     mobileNode.performAction(
                             AccessibilityNodeInfo.ACTION_CLICK
@@ -176,11 +172,9 @@ public class InternetAccessibilityService extends AccessibilityService {
         return running
                 && preferences != null
                 && preferences.getBoolean(
-                        "monitor_enabled", false
-                )
+                        "monitor_enabled", false)
                 && preferences.getBoolean(
-                        "accessibility_consent", false
-                );
+                        "accessibility_consent", false);
     }
 
     // ------------------------------------
@@ -364,13 +358,27 @@ public class InternetAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo node,
             boolean mobile) {
 
+        return findNetworkToggle(node, mobile, null);
+    }
+
+    private AccessibilityNodeInfo findNetworkToggle(
+            AccessibilityNodeInfo node,
+            boolean mobile,
+            AccessibilityNodeInfo clickableParent) {
+
         if (node == null) return null;
+
+        AccessibilityNodeInfo currentClickable = clickableParent;
+
+        if (node.isClickable()) {
+            currentClickable = node;
+        }
 
         if (isNetworkNode(node, mobile)
                 && isExplicitlyOff(node)
-                && node.isClickable()) {
+                && currentClickable != null) {
 
-            return node;
+            return currentClickable;
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -378,7 +386,11 @@ public class InternetAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
 
             AccessibilityNodeInfo result =
-                    findNetworkToggle(child, mobile);
+                    findNetworkToggle(
+                            child,
+                            mobile,
+                            currentClickable
+                    );
 
             if (result != null) {
                 return result;
