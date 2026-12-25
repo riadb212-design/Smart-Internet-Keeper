@@ -2,864 +2,423 @@
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
-import android.content.ContentValues;
-import android.content.Context;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.SharedPreferences;
-import android.database.Cursor;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
-import android.net.Uri;
-import android.os.Build;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.MediaStore;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
-import java.text.SimpleDateFormat;
-import java.util.Date;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 
-public class InternetAccessibilityService extends AccessibilityService {
+public class InternetAccessibilityService extends AccessibilityService
+        implements SharedPreferences.OnSharedPreferenceChangeListener {
 
-    private static final String PREFS = "InternetKeeperSettings";
+    private static final String PREFS_NAME = "InternetKeeperSettings";
+    private static final String KEY_MONITOR = "monitor_enabled";
+    private static final String KEY_INTERVAL = "interval_minutes";
 
-    private static final long PANEL_DELAY = 2000;
-    private static final long CLOSE_DELAY = 1000;
+    private static final int DEFAULT_INTERVAL = 15;
+    private static final int MIN_INTERVAL = 1;
+    private static final int MAX_INTERVAL = 15;
 
-    private static final String FILE_NAME =
-            "InternetKeeper_Diagnostic.txt";
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private Handler handler;
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
 
-    private boolean running = false;
-    private boolean waitingForQuickSettings = false;
-    private boolean diagnosticSaved = false;
+    private boolean checkInProgress = false;
+    private boolean panelOpenedByUs = false;
 
-    private boolean wifiCallbackRegistered = false;
-    private boolean mobileCallbackRegistered = false;
-
-    private ConnectivityManager.NetworkCallback wifiCallback;
-    private ConnectivityManager.NetworkCallback mobileCallback;
-
-    // ------------------------------------
-    // Monitoring task
-    // ------------------------------------
-
-    private final Runnable monitorTask = new Runnable() {
-        @Override
-        public void run() {
-
-            if (!running) return;
-
-            if (isMonitoringAllowed()) {
-                checkConnections();
-            }
-
-            int minutes = preferences.getInt(
-                    "interval_minutes", 1
-            );
-
-            minutes = Math.max(1, Math.min(15, minutes));
-
-            handler.postDelayed(
-                    this,
-                    TimeUnit.MINUTES.toMillis(minutes)
-            );
-        }
-    };
-
-    // ------------------------------------
-    // Preference changes
-    // ------------------------------------
-
-    private final SharedPreferences.OnSharedPreferenceChangeListener
-            preferenceListener = (sharedPreferences, key) -> {
-
-        if (handler == null || !running) return;
-
-        if ("interval_minutes".equals(key)
-                || "monitor_enabled".equals(key)) {
-
-            handler.removeCallbacks(monitorTask);
-
-            if (isMonitoringAllowed()) {
-                handler.post(monitorTask);
-            }
-        }
-    };
-
-    // ------------------------------------
-    // Diagnostic task
-    // ------------------------------------
-
-    private final Runnable diagnosticTask = new Runnable() {
-        @Override
-        public void run() {
-
-            if (!isMonitoringAllowed()) {
-                closeQuickSettings();
-                return;
-            }
-
-            AccessibilityNodeInfo root =
-                    getRootInActiveWindow();
-
-            String report = createDiagnosticReport(root);
-
-            boolean saved = saveDiagnosticReport(report);
-
-            if (!saved) {
-                report += "\n\nREPORT_SAVE_STATUS: FAILED";
-            }
-
-            closeQuickSettingsDelayed();
-        }
-    };
-
-    // ------------------------------------
-    // Service connection
-    // ------------------------------------
+    private final Runnable monitoringRunnable = this::runMonitoring;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
 
-        preferences = getSharedPreferences(
-                PREFS,
-                Context.MODE_PRIVATE
-        );
+        preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        preferences.registerOnSharedPreferenceChangeListener(this);
 
-        handler = new Handler(Looper.getMainLooper());
+        connectivityManager =
+                (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
 
-        connectivityManager = (ConnectivityManager)
-                getSystemService(Context.CONNECTIVITY_SERVICE);
+        AccessibilityServiceInfo info = getServiceInfo();
 
-        preferences.registerOnSharedPreferenceChangeListener(
-                preferenceListener
-        );
+        if (info != null) {
+            info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+            setServiceInfo(info);
+        }
 
-        running = true;
-
-        registerNetworkMonitoring();
-
-        handler.post(monitorTask);
+        if (isMonitoringEnabled()) {
+            handler.post(monitoringRunnable);
+        }
     }
 
-    private boolean isMonitoringAllowed() {
-
-        return running
-                && preferences != null
-                && preferences.getBoolean(
-                        "monitor_enabled", false)
-                && preferences.getBoolean(
-                        "accessibility_consent", false);
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        // لا نحتاج إلى تسجيل أحداث أو عرض معلومات للمستخدم.
     }
 
-    // ------------------------------------
-    // Connection checking
-    // ------------------------------------
+    @Override
+    public void onInterrupt() {
+        // لا توجد عملية إضافية عند المقاطعة.
+    }
 
-    private void checkConnections() {
+    @Override
+    public void onSharedPreferenceChanged(
+            SharedPreferences sharedPreferences, String key) {
 
-        if (!isMonitoringAllowed()) return;
+        if (KEY_MONITOR.equals(key)) {
+            handler.removeCallbacks(monitoringRunnable);
+            handler.removeCallbacksAndMessages(null);
 
-        if (waitingForQuickSettings) return;
+            checkInProgress = false;
 
-        if (hasValidatedWifi() || hasValidatedMobile()) {
+            if (isMonitoringEnabled()) {
+                handler.post(monitoringRunnable);
+            } else {
+                closeQuickSettings();
+            }
+
+        } else if (KEY_INTERVAL.equals(key)) {
+            if (isMonitoringEnabled() && !checkInProgress) {
+                handler.removeCallbacks(monitoringRunnable);
+                handler.post(monitoringRunnable);
+            }
+        }
+    }
+
+    private boolean isMonitoringEnabled() {
+        return preferences != null
+                && preferences.getBoolean(KEY_MONITOR, false);
+    }
+
+    private int getIntervalMinutes() {
+        int value = preferences.getInt(
+                KEY_INTERVAL, DEFAULT_INTERVAL);
+
+        return Math.max(MIN_INTERVAL,
+                Math.min(MAX_INTERVAL, value));
+    }
+
+    private void runMonitoring() {
+        if (!isMonitoringEnabled()) {
             return;
         }
 
-        if (wasRecentlyAttempted()) {
+        if (checkInProgress) {
+            scheduleNextCheck();
             return;
         }
 
-        saveAttempt();
+        if (hasValidatedInternet()) {
+            scheduleNextCheck();
+            return;
+        }
 
-        diagnosticSaved = false;
-
+        checkInProgress = true;
         openQuickSettings();
     }
 
-    private boolean hasValidatedWifi() {
+    private void scheduleNextCheck() {
+        handler.removeCallbacks(monitoringRunnable);
 
-        return hasValidatedTransport(
-                NetworkCapabilities.TRANSPORT_WIFI
-        );
+        if (isMonitoringEnabled()) {
+            long delay = getIntervalMinutes() * 60L * 1000L;
+            handler.postDelayed(monitoringRunnable, delay);
+        }
     }
 
-    private boolean hasValidatedMobile() {
-
-        return hasValidatedTransport(
-                NetworkCapabilities.TRANSPORT_CELLULAR
-        );
-    }
-
-    private boolean hasValidatedTransport(int transport) {
-
-        if (connectivityManager == null) return false;
-
-        try {
-
-            for (Network network :
-                    connectivityManager.getAllNetworks()) {
-
-                NetworkCapabilities capabilities =
-                        connectivityManager.getNetworkCapabilities(
-                                network
-                        );
-
-                if (capabilities == null) continue;
-
-                boolean correctTransport =
-                        capabilities.hasTransport(transport);
-
-                boolean internet =
-                        capabilities.hasCapability(
-                                NetworkCapabilities.NET_CAPABILITY_INTERNET
-                        );
-
-                boolean validated =
-                        capabilities.hasCapability(
-                                NetworkCapabilities.NET_CAPABILITY_VALIDATED
-                        );
-
-                if (correctTransport && internet && validated) {
-                    return true;
-                }
-            }
-
-        } catch (RuntimeException ignored) {
+    private boolean hasValidatedInternet() {
+        if (connectivityManager == null) {
+            return false;
         }
 
-        return false;
+        try {
+            Network activeNetwork =
+                    connectivityManager.getActiveNetwork();
+
+            if (activeNetwork == null) {
+                return false;
+            }
+
+            NetworkCapabilities capabilities =
+                    connectivityManager.getNetworkCapabilities(activeNetwork);
+
+            return capabilities != null
+                    && capabilities.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && capabilities.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+
+        } catch (Exception ignored) {
+            return false;
+        }
     }
-
-    // ------------------------------------
-    // Retry protection
-    // ------------------------------------
-
-    private long getRetryLimit() {
-
-        int minutes = preferences.getInt(
-                "interval_minutes", 1
-        );
-
-        minutes = Math.max(1, Math.min(15, minutes));
-
-        return TimeUnit.MINUTES.toMillis(minutes);
-    }
-
-    private boolean wasRecentlyAttempted() {
-
-        long last = preferences.getLong(
-                "last_diagnostic_attempt", 0
-        );
-
-        return System.currentTimeMillis() - last
-                < getRetryLimit();
-    }
-
-    private void saveAttempt() {
-
-        preferences.edit()
-                .putLong(
-                        "last_diagnostic_attempt",
-                        System.currentTimeMillis()
-                )
-                .apply();
-    }
-
-    // ------------------------------------
-    // Open Quick Settings
-    // ------------------------------------
 
     private void openQuickSettings() {
-
-        if (!isMonitoringAllowed()) return;
-
-        if (waitingForQuickSettings) return;
-
-        waitingForQuickSettings = true;
-
         boolean opened = performGlobalAction(
-                GLOBAL_ACTION_QUICK_SETTINGS
-        );
+                GLOBAL_ACTION_QUICK_SETTINGS);
 
         if (!opened) {
-
-            waitingForQuickSettings = false;
+            finishMonitoringCycle();
             return;
         }
 
+        panelOpenedByUs = true;
+
         handler.postDelayed(
-                diagnosticTask,
-                PANEL_DELAY
+                () -> inspectNetworkSwitches(0),
+                1200
         );
     }
 
-    private void closeQuickSettingsDelayed() {
-
-        handler.postDelayed(
-                this::closeQuickSettings,
-                CLOSE_DELAY
-        );
-    }
-
-    private void closeQuickSettings() {
-
-        if (waitingForQuickSettings) {
-            performGlobalAction(GLOBAL_ACTION_BACK);
+    private void inspectNetworkSwitches(int retry) {
+        if (!isMonitoringEnabled()) {
+            finishMonitoringCycle();
+            return;
         }
 
-        waitingForQuickSettings = false;
+        if (hasValidatedInternet()) {
+            finishMonitoringCycle();
+            return;
+        }
+
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+
+        if (root == null || !isSystemUi(root)) {
+            retryOrFinish(retry);
+            return;
+        }
+
+        AccessibilityNodeInfo wifiSwitch =
+                findNetworkSwitch(root, NetworkType.WIFI);
+
+        AccessibilityNodeInfo mobileSwitch =
+                findNetworkSwitch(root, NetworkType.MOBILE);
+
+        if (wifiSwitch == null && mobileSwitch == null) {
+            retryOrFinish(retry);
+            return;
+        }
+
+        boolean wifiIsOn =
+                wifiSwitch != null && wifiSwitch.isChecked();
+
+        boolean mobileIsOn =
+                mobileSwitch != null && mobileSwitch.isChecked();
+
+        // الأولوية لتشغيل Wi-Fi إذا كان متوقفاً.
+        if (wifiSwitch != null && !wifiIsOn) {
+            boolean clicked = clickSwitch(wifiSwitch);
+
+            if (clicked) {
+                handler.postDelayed(
+                        this::checkMobileAfterWifi,
+                        3000
+                );
+            } else {
+                finishMonitoringCycle();
+            }
+
+            return;
+        }
+
+        // إذا كان Wi-Fi يعمل دون إنترنت، نحاول تشغيل بيانات الهاتف.
+        if (mobileSwitch != null && !mobileIsOn) {
+            boolean clicked = clickSwitch(mobileSwitch);
+
+            if (clicked) {
+                handler.postDelayed(
+                        this::finishMonitoringCycle,
+                        1200
+                );
+            } else {
+                finishMonitoringCycle();
+            }
+
+            return;
+        }
+
+        // كلا المفتاحين يعملان بالفعل.
+        finishMonitoringCycle();
     }
 
-    // ------------------------------------
-    // Create diagnostic report
-    // ------------------------------------
+    private void checkMobileAfterWifi() {
+        if (!isMonitoringEnabled() || hasValidatedInternet()) {
+            finishMonitoringCycle();
+            return;
+        }
 
-    private String createDiagnosticReport(
-            AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
 
-        StringBuilder report = new StringBuilder();
+        if (root == null || !isSystemUi(root)) {
+            finishMonitoringCycle();
+            return;
+        }
 
-        String date = new SimpleDateFormat(
-                "yyyy-MM-dd HH:mm:ss",
-                Locale.ROOT
-        ).format(new Date());
+        AccessibilityNodeInfo mobileSwitch =
+                findNetworkSwitch(root, NetworkType.MOBILE);
 
-        report.append("SMART INTERNET KEEPER\n");
-        report.append("ACCESSIBILITY DIAGNOSTIC\n");
-        report.append("Date: ").append(date).append("\n");
-        report.append("--------------------------------\n");
+        if (mobileSwitch != null && !mobileSwitch.isChecked()) {
+            clickSwitch(mobileSwitch);
+        }
 
-        if (root == null) {
+        handler.postDelayed(
+                this::finishMonitoringCycle,
+                1200
+        );
+    }
 
-            report.append(
-                    "ROOT_STATUS: NULL\n"
+    private void retryOrFinish(int retry) {
+        if (retry < 3) {
+            handler.postDelayed(
+                    () -> inspectNetworkSwitches(retry + 1),
+                    700
             );
-
-            return report.toString();
+        } else {
+            finishMonitoringCycle();
         }
+    }
 
-        report.append("ROOT_STATUS: AVAILABLE\n");
-
+    private boolean isSystemUi(AccessibilityNodeInfo root) {
         CharSequence packageName = root.getPackageName();
 
-        if (packageName != null) {
-            report.append("PACKAGE: ")
-                    .append(packageName)
-                    .append("\n");
-        }
-
-        report.append("\n");
-        report.append("MATCHED NETWORK ELEMENTS\n");
-        report.append("--------------------------------\n");
-
-        int count = scanTree(
-                root,
-                report,
-                0
-        );
-
-        report.append("\n");
-        report.append("--------------------------------\n");
-        report.append("MATCHED_ELEMENTS: ")
-                .append(count)
-                .append("\n");
-
-        if (count == 0) {
-            report.append(
-                    "No Wi-Fi or Mobile Data elements were identified.\n"
-            );
-        }
-
-        report.append(
-                "\nNo button was clicked during this diagnostic.\n"
-        );
-
-        return report.toString();
+        return packageName != null
+                && "com.android.systemui".contentEquals(packageName);
     }
 
-    // ------------------------------------
-    // Scan Accessibility tree
-    // ------------------------------------
+    private enum NetworkType {
+        WIFI,
+        MOBILE
+    }
 
-    private int scanTree(
-            AccessibilityNodeInfo node,
-            StringBuilder report,
-            int depth) {
+    private AccessibilityNodeInfo findNetworkSwitch(
+            AccessibilityNodeInfo node, NetworkType type) {
 
-        if (node == null || depth > 40) {
-            return 0;
+        if (node == null) {
+            return null;
         }
 
-        int count = 0;
+        CharSequence className = node.getClassName();
 
-        if (isNetworkElement(node)) {
+        boolean isSwitch = className != null
+                && className.toString().contains("Switch");
 
-            count++;
+        if (isSwitch && node.isCheckable()
+                && node.isClickable() && node.isEnabled()) {
 
-            report.append("\n");
-            report.append("NETWORK ELEMENT\n");
+            String text = getNodeText(node);
 
-            appendNodeDetails(
-                    report,
-                    node,
-                    "MATCH"
-            );
-
-            AccessibilityNodeInfo parent = node.getParent();
-
-            for (int i = 1; i <= 3 && parent != null; i++) {
-
-                report.append("\nPARENT LEVEL ")
-                        .append(i)
-                        .append("\n");
-
-                appendNodeDetails(
-                        report,
-                        parent,
-                        "PARENT"
-                );
-
-                parent = parent.getParent();
+            if (matchesNetworkType(text, type)) {
+                return node;
             }
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {
-
             AccessibilityNodeInfo child = node.getChild(i);
 
-            count += scanTree(
-                    child,
-                    report,
-                    depth + 1
-            );
+            if (child == null) {
+                continue;
+            }
+
+            AccessibilityNodeInfo result =
+                    findNetworkSwitch(child, type);
+
+            if (result != null) {
+                return result;
+            }
         }
 
-        return count;
+        return null;
     }
 
-    // ------------------------------------
-    // Identify network elements
-    // ------------------------------------
-
-    private boolean isNetworkElement(
-            AccessibilityNodeInfo node) {
-
-        String combined = getNodeInformation(node)
-                .toLowerCase(Locale.ROOT);
-
-        return containsWifiKeyword(combined)
-                || containsMobileKeyword(combined);
-    }
-
-    private boolean containsWifiKeyword(String value) {
-
-        return value.contains("wi-fi")
-                || value.contains("wifi")
-                || value.contains("wlan")
-                || value.contains("واي فاي")
-                || value.contains("وايفاي")
-                || value.contains("sans fil");
-    }
-
-    private boolean containsMobileKeyword(String value) {
-
-        return value.contains("mobile data")
-                || value.contains("mobile network")
-                || value.contains("cellular data")
-                || value.contains("cellulardata")
-                || value.contains("mobiledata")
-                || value.contains("données mobiles")
-                || value.contains("données cellulaires")
-                || value.contains("بيانات الهاتف")
-                || value.contains("بيانات الجوال")
-                || value.contains("بيانات المحمول")
-                || value.contains("datos móviles")
-                || value.contains("datos celulares")
-                || value.contains("dados móveis")
-                || value.contains("mobilfunkdaten")
-                || value.contains("mobiele gegevens")
-                || value.contains("dati mobili");
-    }
-
-    // ------------------------------------
-    // Node information
-    // ------------------------------------
-
-    private String getNodeInformation(
-            AccessibilityNodeInfo node) {
-
+    private String getNodeText(AccessibilityNodeInfo node) {
         StringBuilder result = new StringBuilder();
 
         CharSequence text = node.getText();
-
-        CharSequence description =
-                node.getContentDescription();
-
-        String id = node.getViewIdResourceName();
+        CharSequence description = node.getContentDescription();
 
         if (text != null) {
             result.append(text).append(" ");
         }
 
         if (description != null) {
-            result.append(description).append(" ");
+            result.append(description);
         }
 
-        if (id != null) {
-            result.append(id).append(" ");
-        }
-
-        return result.toString();
+        return result.toString().toLowerCase(Locale.ROOT);
     }
 
-    // ------------------------------------
-    // Append node details
-    // ------------------------------------
+    private boolean matchesNetworkType(
+            String value, NetworkType type) {
 
-    private void appendNodeDetails(
-            StringBuilder report,
-            AccessibilityNodeInfo node,
-            String type) {
-
-        report.append("TYPE: ")
-                .append(type)
-                .append("\n");
-
-        report.append("CLASS: ")
-                .append(node.getClassName())
-                .append("\n");
-
-        report.append("TEXT: ")
-                .append(node.getText())
-                .append("\n");
-
-        report.append("DESCRIPTION: ")
-                .append(node.getContentDescription())
-                .append("\n");
-
-        report.append("VIEW_ID: ")
-                .append(node.getViewIdResourceName())
-                .append("\n");
-
-        report.append("CLICKABLE: ")
-                .append(node.isClickable())
-                .append("\n");
-
-        report.append("CHECKABLE: ")
-                .append(node.isCheckable())
-                .append("\n");
-
-        report.append("CHECKED: ")
-                .append(node.isChecked())
-                .append("\n");
-
-        report.append("SELECTED: ")
-                .append(node.isSelected())
-                .append("\n");
-
-        report.append("ENABLED: ")
-                .append(node.isEnabled())
-                .append("\n");
-
-        if (Build.VERSION.SDK_INT >= 30) {
-
-            report.append("STATE_DESCRIPTION: ")
-                    .append(node.getStateDescription())
-                    .append("\n");
-        }
-    }
-
-    // ------------------------------------
-    // Save report to Downloads
-    // ------------------------------------
-
-    private boolean saveDiagnosticReport(String report) {
-
-        if (Build.VERSION.SDK_INT >= 29) {
-
-            return saveToPublicDownloads(report);
+        if (type == NetworkType.WIFI) {
+            return value.contains("wi-fi")
+                    || value.contains("wifi")
+                    || value.contains("واي فاي")
+                    || value.contains("وايفاي");
         }
 
-        return saveToAppDownloads(report);
+        return value.contains("بيانات الهاتف")
+                || value.contains("بيانات الجوال")
+                || value.contains("البيانات الخلوية")
+                || value.contains("بيانات الموبايل")
+                || value.contains("mobile data")
+                || value.contains("cellular data")
+                || value.contains("mobile network")
+                || value.contains("données mobiles")
+                || value.contains("donnees mobiles")
+                || value.contains("données cellulaires")
+                || value.contains("donnees cellulaires")
+                || value.contains("datos móviles")
+                || value.contains("datos moviles")
+                || value.contains("dati mobili")
+                || value.contains("モバイルデータ")
+                || value.contains("移动数据")
+                || value.contains("셀룰러 데이터");
     }
 
-    private boolean saveToPublicDownloads(String report) {
-
-        android.content.ContentResolver resolver =
-                getContentResolver();
-
-        Uri collection =
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-
-        String relativePath =
-                Environment.DIRECTORY_DOWNLOADS + "/";
-
-        try {
-
-            // Remove the previous report with the same name.
-            String selection =
-                    MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
-                    + MediaStore.MediaColumns.RELATIVE_PATH + "=?";
-
-            String[] selectionArgs = {
-                    FILE_NAME,
-                    relativePath
-            };
-
-            try (Cursor cursor = resolver.query(
-                    collection,
-                    new String[]{
-                            MediaStore.MediaColumns._ID
-                    },
-                    selection,
-                    selectionArgs,
-                    null)) {
-
-                if (cursor != null) {
-
-                    while (cursor.moveToNext()) {
-
-                        long id = cursor.getLong(0);
-
-                        Uri oldFile = Uri.withAppendedPath(
-                                collection,
-                                String.valueOf(id)
-                        );
-
-                        resolver.delete(
-                                oldFile,
-                                null,
-                                null
-                        );
-                    }
-                }
-            }
-
-            ContentValues values = new ContentValues();
-
-            values.put(
-                    MediaStore.MediaColumns.DISPLAY_NAME,
-                    FILE_NAME
-            );
-
-            values.put(
-                    MediaStore.MediaColumns.MIME_TYPE,
-                    "text/plain"
-            );
-
-            values.put(
-                    MediaStore.MediaColumns.RELATIVE_PATH,
-                    relativePath
-            );
-
-            Uri fileUri = resolver.insert(
-                    collection,
-                    values
-            );
-
-            if (fileUri == null) {
-                return false;
-            }
-
-            try (OutputStream output =
-                         resolver.openOutputStream(fileUri)) {
-
-                if (output == null) {
-                    return false;
-                }
-
-                output.write(
-                        report.getBytes(StandardCharsets.UTF_8)
-                );
-
-                output.flush();
-
-                return true;
-            }
-
-        } catch (Exception ignored) {
-
+    private boolean clickSwitch(AccessibilityNodeInfo networkSwitch) {
+        if (networkSwitch == null
+                || !networkSwitch.isEnabled()
+                || !networkSwitch.isClickable()) {
             return false;
         }
+
+        return networkSwitch.performAction(
+                AccessibilityNodeInfo.ACTION_CLICK);
     }
 
-    private boolean saveToAppDownloads(String report) {
-
-        try {
-
-            File directory = getExternalFilesDir(
-                    Environment.DIRECTORY_DOWNLOADS
-            );
-
-            if (directory == null) {
-                return false;
-            }
-
-            if (!directory.exists() && !directory.mkdirs()) {
-                return false;
-            }
-
-            File file = new File(
-                    directory,
-                    FILE_NAME
-            );
-
-            try (FileOutputStream output =
-                         new FileOutputStream(file)) {
-
-                output.write(
-                        report.getBytes(StandardCharsets.UTF_8)
-                );
-
-                output.flush();
-
-                return true;
-            }
-
-        } catch (Exception ignored) {
-
-            return false;
+    private void finishMonitoringCycle() {
+        if (panelOpenedByUs) {
+            closeQuickSettings();
         }
+
+        checkInProgress = false;
+        scheduleNextCheck();
     }
 
-    // ------------------------------------
-    // Network callbacks
-    // ------------------------------------
+    private void closeQuickSettings() {
+        if (panelOpenedByUs) {
+            panelOpenedByUs = false;
 
-    private void registerNetworkMonitoring() {
-
-        if (connectivityManager == null) return;
-
-        NetworkRequest wifiRequest =
-                new NetworkRequest.Builder()
-                        .addCapability(
-                                NetworkCapabilities.NET_CAPABILITY_INTERNET
-                        )
-                        .addTransportType(
-                                NetworkCapabilities.TRANSPORT_WIFI
-                        )
-                        .build();
-
-        NetworkRequest mobileRequest =
-                new NetworkRequest.Builder()
-                        .addCapability(
-                                NetworkCapabilities.NET_CAPABILITY_INTERNET
-                        )
-                        .addTransportType(
-                                NetworkCapabilities.TRANSPORT_CELLULAR
-                        )
-                        .build();
-
-        wifiCallback =
-                new ConnectivityManager.NetworkCallback() {};
-
-        mobileCallback =
-                new ConnectivityManager.NetworkCallback() {};
-
-        try {
-
-            connectivityManager.registerNetworkCallback(
-                    wifiRequest,
-                    wifiCallback
+            handler.postDelayed(
+                    () -> performGlobalAction(GLOBAL_ACTION_BACK),
+                    300
             );
-
-            wifiCallbackRegistered = true;
-
-        } catch (RuntimeException ignored) {
         }
-
-        try {
-
-            connectivityManager.registerNetworkCallback(
-                    mobileRequest,
-                    mobileCallback
-            );
-
-            mobileCallbackRegistered = true;
-
-        } catch (RuntimeException ignored) {
-        }
-    }
-
-    // ------------------------------------
-    // Accessibility lifecycle
-    // ------------------------------------
-
-    @Override
-    public void onAccessibilityEvent(AccessibilityEvent event) {
-        // No screen content is displayed or uploaded.
-    }
-
-    @Override
-    public void onInterrupt() {
-
-        if (handler != null) {
-
-            handler.removeCallbacks(diagnosticTask);
-        }
-
-        if (waitingForQuickSettings) {
-            performGlobalAction(GLOBAL_ACTION_BACK);
-        }
-
-        waitingForQuickSettings = false;
     }
 
     @Override
     public void onDestroy() {
-
-        running = false;
+        handler.removeCallbacksAndMessages(null);
 
         if (preferences != null) {
-
-            preferences.unregisterOnSharedPreferenceChangeListener(
-                    preferenceListener
-            );
-        }
-
-        if (handler != null) {
-
-            handler.removeCallbacks(monitorTask);
-            handler.removeCallbacks(diagnosticTask);
-            handler.removeCallbacksAndMessages(null);
-        }
-
-        if (connectivityManager != null) {
-
-            if (wifiCallbackRegistered && wifiCallback != null) {
-
-                try {
-                    connectivityManager.unregisterNetworkCallback(
-                            wifiCallback
-                    );
-                } catch (RuntimeException ignored) {
-                }
-            }
-
-            if (mobileCallbackRegistered && mobileCallback != null) {
-
-                try {
-                    connectivityManager.unregisterNetworkCallback(
-                            mobileCallback
-                    );
-                } catch (RuntimeException ignored) {
-                }
-            }
+            preferences.unregisterOnSharedPreferenceChangeListener(this);
         }
 
         super.onDestroy();
