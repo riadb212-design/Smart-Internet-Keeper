@@ -10,15 +10,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
 
-import androidx.work.Constraints;
-import androidx.work.ExistingPeriodicWorkPolicy;
-import androidx.work.ExistingWorkPolicy;
-import androidx.work.NetworkType;
-import androidx.work.OneTimeWorkRequest;
-import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
-
-import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
 
@@ -68,18 +60,23 @@ public class MainActivity extends Activity {
                 MODE_PRIVATE
         );
 
+        // Cancel old WorkManager tasks.
+        WorkManager.getInstance(this)
+                .cancelUniqueWork(WORK_NAME);
+
+        WorkManager.getInstance(this)
+                .cancelUniqueWork(INITIAL_CHECK_NAME);
+
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(24, 24, 24, 32);
 
-        // Application title
         TextView title = new TextView(this);
         title.setText("Smart Internet Keeper");
         title.setTextSize(25);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
 
-        // Monitoring interval appears near the top.
         TextView intervalLabel = new TextView(this);
         intervalLabel.setText("Monitoring interval");
         intervalLabel.setTextSize(18);
@@ -87,7 +84,6 @@ public class MainActivity extends Activity {
         layout.addView(intervalLabel);
 
         intervalSpinner = new Spinner(this);
-        intervalSpinner.setVisibility(View.VISIBLE);
 
         ArrayAdapter<String> adapter = new ArrayAdapter<>(
                 this,
@@ -110,6 +106,7 @@ public class MainActivity extends Activity {
         );
 
         intervalSpinner.setSelection(selectedIndex);
+
         layout.addView(
                 intervalSpinner,
                 new LinearLayout.LayoutParams(
@@ -142,9 +139,10 @@ public class MainActivity extends Activity {
                 }
         );
 
-        // Monitoring switch
         monitorSwitch = new Switch(this);
-        monitorSwitch.setText("Enable automatic monitoring");
+        monitorSwitch.setText(
+                "Enable automatic monitoring"
+        );
         monitorSwitch.setTextSize(16);
         monitorSwitch.setPadding(0, 20, 0, 20);
         layout.addView(monitorSwitch);
@@ -163,6 +161,7 @@ public class MainActivity extends Activity {
 
         if (!consentGiven) {
             enabled = false;
+
             preferences.edit()
                     .putBoolean("monitor_enabled", false)
                     .apply();
@@ -194,17 +193,10 @@ public class MainActivity extends Activity {
                             .putBoolean("monitor_enabled", isEnabled)
                             .apply();
 
-                    if (isEnabled) {
-                        scheduleMonitoring();
-                    } else {
-                        stopMonitoring();
-                    }
-
                     updateStatus(isEnabled);
                 }
         );
 
-        // Accessibility disclosure
         TextView disclosureTitle = new TextView(this);
         disclosureTitle.setText(
                 "ACCESSIBILITY SERVICE DISCLOSURE"
@@ -215,31 +207,29 @@ public class MainActivity extends Activity {
 
         TextView disclosure = new TextView(this);
         disclosure.setText(
-                "This app can use Android Accessibility to attempt " +
-                "to interact with visible network controls when " +
-                "automatic monitoring is enabled and you have " +
+                "This app uses Android Accessibility Service " +
+                "to support background internet monitoring " +
+                "when monitoring is enabled and you have " +
                 "given your consent.\n\n" +
 
-                "The service may inspect visible screen text and " +
-                "interface elements to identify network controls. " +
-                "It may open the Quick Settings panel temporarily " +
-                "and attempt to interact with Wi-Fi or mobile " +
-                "network controls when the required conditions " +
-                "are met.\n\n" +
+                "The service checks network availability " +
+                "at the interval selected in the app.\n\n" +
 
-                "The service does not send screen content to our " +
-                "servers. Network monitoring information is stored " +
-                "locally on this device.\n\n" +
+                "This version does not open Quick Settings " +
+                "or interact with visible network controls.\n\n" +
 
-                "You can revoke your consent here or disable the " +
-                "Accessibility service at any time in Android Settings.\n\n" +
+                "Network monitoring information is stored " +
+                "locally on this device and is not sent " +
+                "to our servers.\n\n" +
 
-                "Android may restrict or prevent some actions."
+                "You can revoke your consent here or disable " +
+                "the Accessibility service at any time " +
+                "in Android Settings."
         );
+
         disclosure.setTextSize(15);
         layout.addView(disclosure);
 
-        // User consent
         consentCheckBox = new CheckBox(this);
         consentCheckBox.setText(
                 "I have read and agree to the Accessibility service use."
@@ -260,12 +250,16 @@ public class MainActivity extends Activity {
 
                     if (!checked) {
                         monitorSwitch.setChecked(false);
-                        stopMonitoring();
+
+                        preferences.edit()
+                                .putBoolean("monitor_enabled", false)
+                                .apply();
+
+                        updateStatus(false);
                     }
                 }
         );
 
-        // Accessibility settings button
         Button accessibilityButton = new Button(this);
         accessibilityButton.setText(
                 "Open Accessibility Settings"
@@ -290,17 +284,12 @@ public class MainActivity extends Activity {
             );
         });
 
-        // Scrollable screen
         ScrollView scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
         scrollView.setVerticalScrollBarEnabled(true);
         scrollView.addView(layout);
 
         setContentView(scrollView);
-
-        if (enabled) {
-            scheduleMonitoring();
-        }
     }
 
     @Override
@@ -316,56 +305,6 @@ public class MainActivity extends Activity {
             monitorSwitch.setChecked(enabled);
             updateStatus(enabled);
         }
-    }
-
-    private void scheduleMonitoring() {
-
-        Constraints constraints =
-                new Constraints.Builder()
-                        .setRequiredNetworkType(
-                                NetworkType.NOT_REQUIRED
-                        )
-                        .build();
-
-        // WorkManager minimum periodic interval is 15 minutes.
-        PeriodicWorkRequest periodicRequest =
-                new PeriodicWorkRequest.Builder(
-                        InternetMonitorWorker.class,
-                        15,
-                        TimeUnit.MINUTES
-                )
-                        .setConstraints(constraints)
-                        .build();
-
-        WorkManager.getInstance(this)
-                .enqueueUniquePeriodicWork(
-                        WORK_NAME,
-                        ExistingPeriodicWorkPolicy.UPDATE,
-                        periodicRequest
-                );
-
-        OneTimeWorkRequest initialRequest =
-                new OneTimeWorkRequest.Builder(
-                        InternetMonitorWorker.class
-                )
-                        .setConstraints(constraints)
-                        .build();
-
-        WorkManager.getInstance(this)
-                .enqueueUniqueWork(
-                        INITIAL_CHECK_NAME,
-                        ExistingWorkPolicy.REPLACE,
-                        initialRequest
-                );
-    }
-
-    private void stopMonitoring() {
-
-        WorkManager.getInstance(this)
-                .cancelUniqueWork(WORK_NAME);
-
-        WorkManager.getInstance(this)
-                .cancelUniqueWork(INITIAL_CHECK_NAME);
     }
 
     private void updateStatus(boolean enabled) {
