@@ -99,7 +99,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 return;
             }
 
-            // Do not change anything if internet has recovered.
+            // Preserve any working internet connection.
             if (hasValidatedWifi() || hasValidatedMobile()) {
                 closeQuickSettings();
                 return;
@@ -124,7 +124,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             } else if (pendingAction == NetworkAction.MOBILE) {
 
-                // Mobile data is considered only when Wi-Fi is ON.
+                // Attempt mobile data only when Wi-Fi is ON.
                 if (getWifiState() != WifiState.ON) {
                     closeQuickSettings();
                     return;
@@ -221,7 +221,7 @@ public class InternetAccessibilityService extends AccessibilityService {
             openQuickSettings(NetworkAction.MOBILE);
         }
 
-        // UNKNOWN: do not perform any action.
+        // UNKNOWN: do nothing.
     }
 
     private WifiState getWifiState() {
@@ -236,7 +236,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                     ? WifiState.ON
                     : WifiState.OFF;
 
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
             return WifiState.UNKNOWN;
         }
     }
@@ -289,7 +289,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 }
             }
 
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
         }
 
         return false;
@@ -568,7 +568,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             wifiCallbackRegistered = true;
 
-        } catch (Exception ignored) {
+        } catch (RuntimeException ignored) {
         }
 
         try {
@@ -580,7 +580,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             mobileCallbackRegistered = true;
 
-        } catch (Exception ignored) {
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -628,7 +628,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                     connectivityManager.unregisterNetworkCallback(
                             wifiCallback
                     );
-                } catch (Exception ignored) {
+                } catch (RuntimeException ignored) {
                 }
             }
 
@@ -638,7 +638,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                     connectivityManager.unregisterNetworkCallback(
                             mobileCallback
                     );
-                } catch (Exception ignored) {
+                } catch (RuntimeException ignored) {
                 }
             }
         }
