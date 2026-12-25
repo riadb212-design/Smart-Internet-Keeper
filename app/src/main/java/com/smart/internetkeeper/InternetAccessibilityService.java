@@ -27,11 +27,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private static final long WAKE_WAIT = 1200;
     private static final long PANEL_WAIT = 900;
-    private static final long CLICK_WAIT = 700;
+    private static final long CLICK_WAIT = 400;
 
-    // فحص الاتصال كل ثانية، لمدة أقصاها 10 ثوانٍ.
-    private static final long CONNECTION_POLL_WAIT = 1000;
-    private static final int MAX_CONNECTION_ATTEMPTS = 10;
+    private static final long WIFI_TEST_WAIT = 5000;
+    private static final long MOBILE_TEST_WAIT = 3000;
+    private static final long CONNECTION_POLL_WAIT = 500;
 
     private static final long CLOSE_WAIT = 700;
 
@@ -48,6 +48,9 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private boolean panelOpenedByApp = false;
     private boolean waitingForConnection = false;
+
+    private int wifiAttempts = 0;
+    private int mobileAttempts = 0;
 
     private final Runnable monitoringRunnable = this::runMonitoring;
 
@@ -203,6 +206,9 @@ public class InternetAccessibilityService extends AccessibilityService
 
             waitingForConnection = true;
 
+            wifiAttempts = 0;
+            mobileAttempts = 0;
+
             handler.postDelayed(() -> {
 
                 if (!isMonitoringEnabled()) {
@@ -242,8 +248,8 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
-    // المرحلة الأولى:
-    // إيقاف بيانات الهاتف ثم تشغيل Wi-Fi وحده.
+    // تشغيل بيانات الهاتف عند الحاجة ثم تشغيل Wi-Fi.
+    // يبقى الاتصالان مفعّلين أثناء اختبار Wi-Fi.
     private void applyNetworkSettings() {
 
         if (!isMonitoringEnabled()) {
@@ -251,8 +257,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // منع تشغيل الاتصالين معاً أثناء الاختبار.
-        setSwitchState(SwitchType.MOBILE, false);
+        setSwitchState(SwitchType.MOBILE, true);
 
         handler.postDelayed(() -> {
 
@@ -263,17 +268,18 @@ public class InternetAccessibilityService extends AccessibilityService
 
             setSwitchState(SwitchType.WIFI, true);
 
-            // نبدأ التحقق من الإنترنت عبر Wi-Fi.
+            wifiAttempts = 0;
+
             handler.postDelayed(
-                    () -> verifyWifiConnection(0),
+                    this::verifyWifiConnection,
                     CONNECTION_POLL_WAIT
             );
 
         }, CLICK_WAIT);
     }
 
-    // فحص Wi-Fi كل ثانية.
-    private void verifyWifiConnection(int attempt) {
+    // فحص Wi-Fi كل نصف ثانية لمدة أقصاها 5 ثوانٍ.
+    private void verifyWifiConnection() {
 
         if (!isMonitoringEnabled()) {
             closeQuickSettings();
@@ -284,62 +290,51 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (wifiHasInternet) {
 
-            // نجح Wi-Fi: نبقيه مفعلاً ونوقف بيانات الهاتف.
+            // نجح Wi-Fi: نوقف بيانات الهاتف فقط.
             setSwitchState(SwitchType.MOBILE, false);
 
             handler.postDelayed(
                     this::closeQuickSettings,
-                    CLICK_WAIT
+                    CLOSE_WAIT
             );
 
             return;
         }
 
-        if (attempt < MAX_CONNECTION_ATTEMPTS - 1) {
+        wifiAttempts++;
+
+        if (wifiAttempts < 10) {
 
             handler.postDelayed(
-                    () -> verifyWifiConnection(attempt + 1),
+                    this::verifyWifiConnection,
                     CONNECTION_POLL_WAIT
             );
 
             return;
         }
 
-        // فشل Wi-Fi بعد انتهاء مدة الاختبار.
-        switchToMobileData();
+        // فشل Wi-Fi: نتركه مفعّلاً ونحتفظ ببيانات الهاتف.
+        startMobileFallback();
     }
 
-    // الانتقال إلى بيانات الهاتف بعد فشل Wi-Fi.
-    private void switchToMobileData() {
+    // بيانات الهاتف تبقى مفعّلة مع Wi-Fi.
+    private void startMobileFallback() {
 
         if (!isMonitoringEnabled()) {
             closeQuickSettings();
             return;
         }
 
-        // نوقف Wi-Fi أولاً.
-        setSwitchState(SwitchType.WIFI, false);
+        mobileAttempts = 0;
 
-        handler.postDelayed(() -> {
-
-            if (!isMonitoringEnabled()) {
-                closeQuickSettings();
-                return;
-            }
-
-            // بعد إيقاف Wi-Fi نشغل بيانات الهاتف.
-            setSwitchState(SwitchType.MOBILE, true);
-
-            handler.postDelayed(
-                    () -> verifyMobileConnection(0),
-                    CONNECTION_POLL_WAIT
-            );
-
-        }, CLICK_WAIT);
+        handler.postDelayed(
+                this::verifyMobileConnection,
+                CONNECTION_POLL_WAIT
+        );
     }
 
-    // فحص بيانات الهاتف كل ثانية.
-    private void verifyMobileConnection(int attempt) {
+    // التحقق من بيانات الهاتف لمدة أقصاها 3 ثوانٍ.
+    private void verifyMobileConnection() {
 
         if (!isMonitoringEnabled()) {
             closeQuickSettings();
@@ -350,30 +345,26 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (mobileHasInternet) {
 
-            // نجحت بيانات الهاتف، ونضمن بقاء Wi-Fi مغلقاً.
-            setSwitchState(SwitchType.WIFI, false);
-
-            handler.postDelayed(
-                    this::closeQuickSettings,
-                    CLICK_WAIT
-            );
-
+            // بيانات الهاتف تعمل، وWi-Fi يبقى مفعّلاً أيضاً.
+            closeQuickSettings();
             return;
         }
 
-        if (attempt < MAX_CONNECTION_ATTEMPTS - 1) {
+        mobileAttempts++;
+
+        if (mobileAttempts < 6) {
 
             handler.postDelayed(
-                    () -> verifyMobileConnection(attempt + 1),
+                    this::verifyMobileConnection,
                     CONNECTION_POLL_WAIT
             );
 
-            return;
-        }
+        } else {
 
-        // لم ينجح أي اتصال: ننهي المحاولة.
-        // ستتم إعادة المحاولة في موعد الفحص القادم.
-        closeQuickSettings();
+            // فشل الاتصالان: نترك المفتاحين مفعّلين
+            // وننتظر موعد الفحص القادم.
+            closeQuickSettings();
+        }
     }
 
     private enum SwitchType {
