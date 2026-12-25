@@ -7,6 +7,14 @@ import android.content.SharedPreferences;
 import android.view.Gravity;
 import android.widget.*;
 
+import androidx.work.Constraints;
+import androidx.work.ExistingPeriodicWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.PeriodicWorkRequest;
+import androidx.work.WorkManager;
+
+import java.util.concurrent.TimeUnit;
+
 public class MainActivity extends Activity {
 
     private TextView statusText;
@@ -16,25 +24,28 @@ public class MainActivity extends Activity {
     private SharedPreferences preferences;
 
     private final String[] intervals = {
-        "1 minute",
-        "2 minutes",
-        "5 minutes",
-        "10 minutes",
         "15 minutes",
-        "30 minutes"
+        "30 minutes",
+        "1 hour",
+        "2 hours",
+        "6 hours",
+        "12 hours"
     };
 
     private final int[] intervalValues = {
-        1, 2, 5, 10, 15, 30
+        15, 30, 60, 120, 360, 720
     };
+
+    private static final String WORK_NAME =
+            "SmartInternetMonitoring";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         preferences = getSharedPreferences(
-            "InternetKeeperSettings",
-            MODE_PRIVATE
+                "InternetKeeperSettings",
+                MODE_PRIVATE
         );
 
         LinearLayout layout = new LinearLayout(this);
@@ -66,22 +77,22 @@ public class MainActivity extends Activity {
         intervalSpinner = new Spinner(this);
 
         ArrayAdapter<String> adapter = new ArrayAdapter<>(
-            this,
-            android.R.layout.simple_spinner_item,
-            intervals
+                this,
+                android.R.layout.simple_spinner_item,
+                intervals
         );
 
         adapter.setDropDownViewResource(
-            android.R.layout.simple_spinner_dropdown_item
+                android.R.layout.simple_spinner_dropdown_item
         );
 
         intervalSpinner.setAdapter(adapter);
 
         int savedInterval = preferences.getInt(
-            "interval_minutes", 5
+                "interval_minutes", 15
         );
 
-        int selectedIndex = 2;
+        int selectedIndex = 0;
 
         for (int i = 0; i < intervalValues.length; i++) {
             if (intervalValues[i] == savedInterval) {
@@ -91,56 +102,98 @@ public class MainActivity extends Activity {
         }
 
         intervalSpinner.setSelection(selectedIndex);
-        layout.addView(intervalSpinner);
 
         boolean enabled = preferences.getBoolean(
-            "monitor_enabled", false
+                "monitor_enabled", false
         );
 
         monitorSwitch.setChecked(enabled);
         updateStatus(enabled);
 
         monitorSwitch.setOnCheckedChangeListener(
-            (button, isEnabled) -> {
-                preferences.edit()
-                    .putBoolean("monitor_enabled", isEnabled)
-                    .apply();
+                (button, isEnabled) -> {
+                    preferences.edit()
+                            .putBoolean("monitor_enabled", isEnabled)
+                            .apply();
 
-                updateStatus(isEnabled);
-            }
+                    if (isEnabled) {
+                        scheduleMonitoring();
+                    } else {
+                        WorkManager.getInstance(this)
+                                .cancelUniqueWork(WORK_NAME);
+                    }
+
+                    updateStatus(isEnabled);
+                }
         );
 
         intervalSpinner.setOnItemSelectedListener(
-            new android.widget.AdapterView.OnItemSelectedListener() {
+                new android.widget.AdapterView.OnItemSelectedListener() {
 
-                @Override
-                public void onItemSelected(
-                    android.widget.AdapterView<?> parent,
-                    android.view.View view,
-                    int position,
-                    long id
-                ) {
-                    preferences.edit()
-                        .putInt(
-                            "interval_minutes",
-                            intervalValues[position]
-                        )
-                        .apply();
+                    @Override
+                    public void onItemSelected(
+                            android.widget.AdapterView<?> parent,
+                            android.view.View view,
+                            int position,
+                            long id) {
+
+                        int minutes = intervalValues[position];
+
+                        preferences.edit()
+                                .putInt("interval_minutes", minutes)
+                                .apply();
+
+                        if (monitorSwitch.isChecked()) {
+                            scheduleMonitoring();
+                        }
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            android.widget.AdapterView<?> parent) {
+                    }
                 }
-
-                @Override
-                public void onNothingSelected(
-                    android.widget.AdapterView<?> parent
-                ) {}
-            }
         );
 
         setContentView(layout);
+
+        if (enabled) {
+            scheduleMonitoring();
+        }
+    }
+
+    private void scheduleMonitoring() {
+
+        int minutes = preferences.getInt(
+                "interval_minutes", 15
+        );
+
+        Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+                .build();
+
+        PeriodicWorkRequest request =
+                new PeriodicWorkRequest.Builder(
+                        InternetMonitorWorker.class,
+                        minutes,
+                        TimeUnit.MINUTES
+                )
+                .setConstraints(constraints)
+                .build();
+
+        WorkManager.getInstance(this)
+                .enqueueUniquePeriodicWork(
+                        WORK_NAME,
+                        ExistingPeriodicWorkPolicy.UPDATE,
+                        request
+                );
     }
 
     private void updateStatus(boolean enabled) {
         statusText.setText(
-            enabled ? "Monitoring is ON" : "Monitoring is OFF"
+                enabled
+                        ? "Monitoring is ON"
+                        : "Monitoring is OFF"
         );
     }
 }
