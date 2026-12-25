@@ -17,10 +17,6 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
-import android.accessibilityservice.AccessibilityServiceInfo;
-import android.view.accessibility.AccessibilityManager;
-
-import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
@@ -29,21 +25,31 @@ public class MainActivity extends Activity {
     private Switch monitorSwitch;
     private Spinner intervalSpinner;
     private CheckBox consentCheckBox;
-    private Button accessibilityButton;
 
     private SharedPreferences preferences;
 
     private final String[] intervals = {
-            "15 minutes",
-            "30 minutes",
-            "1 hour",
-            "2 hours",
-            "6 hours",
-            "12 hours"
+            "1 minute",
+            "2 minutes",
+            "3 minutes",
+            "4 minutes",
+            "5 minutes",
+            "6 minutes",
+            "7 minutes",
+            "8 minutes",
+            "9 minutes",
+            "10 minutes",
+            "11 minutes",
+            "12 minutes",
+            "13 minutes",
+            "14 minutes",
+            "15 minutes"
     };
 
     private final int[] intervalValues = {
-            15, 30, 60, 120, 360, 720
+            1, 2, 3, 4, 5,
+            6, 7, 8, 9, 10,
+            11, 12, 13, 14, 15
     };
 
     private static final String WORK_NAME =
@@ -108,7 +114,7 @@ public class MainActivity extends Activity {
         consentCheckBox.setChecked(consentGiven);
         layout.addView(consentCheckBox);
 
-        accessibilityButton = new Button(this);
+        Button accessibilityButton = new Button(this);
         accessibilityButton.setText(
                 "Open Accessibility Settings"
         );
@@ -134,27 +140,8 @@ public class MainActivity extends Activity {
             );
         });
 
-        consentCheckBox.setOnCheckedChangeListener(
-                (button, checked) -> {
-
-                    preferences.edit()
-                            .putBoolean(
-                                    "accessibility_consent",
-                                    checked
-                            )
-                            .apply();
-
-                    if (!checked) {
-                        monitorSwitch.setChecked(false);
-                        stopMonitoring();
-                    }
-                }
-        );
-
         TextView separator = new TextView(this);
-        separator.setText(
-                "--------------------------------"
-        );
+        separator.setText("--------------------------------");
         separator.setPadding(0, 20, 0, 20);
         layout.addView(separator);
 
@@ -188,7 +175,7 @@ public class MainActivity extends Activity {
         intervalSpinner.setAdapter(adapter);
 
         int savedInterval = preferences.getInt(
-                "interval_minutes", 15
+                "interval_minutes", 1
         );
 
         int selectedIndex = 0;
@@ -216,6 +203,23 @@ public class MainActivity extends Activity {
 
         monitorSwitch.setChecked(enabled);
         updateStatus(enabled);
+
+        consentCheckBox.setOnCheckedChangeListener(
+                (button, checked) -> {
+
+                    preferences.edit()
+                            .putBoolean(
+                                    "accessibility_consent",
+                                    checked
+                            )
+                            .apply();
+
+                    if (!checked) {
+                        monitorSwitch.setChecked(false);
+                        stopMonitoring();
+                    }
+                }
+        );
 
         monitorSwitch.setOnCheckedChangeListener(
                 (button, isEnabled) -> {
@@ -265,10 +269,6 @@ public class MainActivity extends Activity {
                         preferences.edit()
                                 .putInt("interval_minutes", minutes)
                                 .apply();
-
-                        if (monitorSwitch.isChecked()) {
-                            scheduleMonitoring();
-                        }
                     }
 
                     @Override
@@ -278,7 +278,12 @@ public class MainActivity extends Activity {
                 }
         );
 
-        setContentView(layout);
+        // Make the entire screen scrollable.
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setFillViewport(true);
+        scrollView.addView(layout);
+
+        setContentView(scrollView);
 
         if (enabled) {
             scheduleMonitoring();
@@ -290,6 +295,7 @@ public class MainActivity extends Activity {
         super.onResume();
 
         if (monitorSwitch != null) {
+
             boolean enabled = preferences.getBoolean(
                     "monitor_enabled", false
             );
@@ -301,10 +307,6 @@ public class MainActivity extends Activity {
 
     private void scheduleMonitoring() {
 
-        int minutes = preferences.getInt(
-                "interval_minutes", 15
-        );
-
         Constraints constraints =
                 new Constraints.Builder()
                         .setRequiredNetworkType(
@@ -312,10 +314,12 @@ public class MainActivity extends Activity {
                         )
                         .build();
 
+        // WorkManager periodic work cannot be scheduled
+        // more frequently than every 15 minutes.
         PeriodicWorkRequest periodicRequest =
                 new PeriodicWorkRequest.Builder(
                         InternetMonitorWorker.class,
-                        minutes,
+                        15,
                         TimeUnit.MINUTES
                 )
                         .setConstraints(constraints)
