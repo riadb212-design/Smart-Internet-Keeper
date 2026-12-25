@@ -1,9 +1,6 @@
 
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-
     <string name="app_name">Smart Internet Keeper</string>
-
     <string name="accessibility_description">This service interacts with Android network controls, with consent from the user, to attempt to restore Wi-Fi and mobile data connectivity.</string>
-
 </resources>
