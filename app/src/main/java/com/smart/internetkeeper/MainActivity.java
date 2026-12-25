@@ -3,7 +3,9 @@ package com.smart.internetkeeper;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.widget.*;
 
@@ -15,6 +17,10 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.view.accessibility.AccessibilityManager;
+
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
@@ -22,6 +28,8 @@ public class MainActivity extends Activity {
     private TextView statusText;
     private Switch monitorSwitch;
     private Spinner intervalSpinner;
+    private CheckBox consentCheckBox;
+    private Button accessibilityButton;
 
     private SharedPreferences preferences;
 
@@ -64,9 +72,95 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
 
+        TextView disclosure = new TextView(this);
+        disclosure.setText(
+                "ACCESSIBILITY SERVICE DISCLOSURE\n\n" +
+                "This app can use Android Accessibility to attempt " +
+                "to interact with visible network controls when " +
+                "automatic monitoring is enabled and you have " +
+                "given your consent.\n\n" +
+                "The service may inspect visible screen text and " +
+                "interface elements to identify network controls. " +
+                "It may open the Quick Settings panel temporarily " +
+                "and attempt to interact with Wi-Fi or mobile " +
+                "network controls when the required conditions " +
+                "are met.\n\n" +
+                "The service does not send screen content to our " +
+                "servers. Network monitoring information is stored " +
+                "locally on this device.\n\n" +
+                "You can revoke your consent here or disable the " +
+                "Accessibility service at any time in Android Settings.\n\n" +
+                "Android may restrict or prevent some actions."
+        );
+        disclosure.setTextSize(15);
+        disclosure.setPadding(0, 30, 0, 20);
+        layout.addView(disclosure);
+
+        consentCheckBox = new CheckBox(this);
+        consentCheckBox.setText(
+                "I have read and agree to the Accessibility service use."
+        );
+
+        boolean consentGiven = preferences.getBoolean(
+                "accessibility_consent", false
+        );
+
+        consentCheckBox.setChecked(consentGiven);
+        layout.addView(consentCheckBox);
+
+        accessibilityButton = new Button(this);
+        accessibilityButton.setText(
+                "Open Accessibility Settings"
+        );
+        layout.addView(accessibilityButton);
+
+        accessibilityButton.setOnClickListener(view -> {
+
+            if (!consentCheckBox.isChecked()) {
+                Toast.makeText(
+                        this,
+                        "Please accept the disclosure first.",
+                        Toast.LENGTH_LONG
+                ).show();
+                return;
+            }
+
+            preferences.edit()
+                    .putBoolean("accessibility_consent", true)
+                    .apply();
+
+            startActivity(
+                    new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            );
+        });
+
+        consentCheckBox.setOnCheckedChangeListener(
+                (button, checked) -> {
+
+                    preferences.edit()
+                            .putBoolean(
+                                    "accessibility_consent",
+                                    checked
+                            )
+                            .apply();
+
+                    if (!checked) {
+                        monitorSwitch.setChecked(false);
+                        stopMonitoring();
+                    }
+                }
+        );
+
+        TextView separator = new TextView(this);
+        separator.setText(
+                "--------------------------------"
+        );
+        separator.setPadding(0, 20, 0, 20);
+        layout.addView(separator);
+
         statusText = new TextView(this);
         statusText.setTextSize(18);
-        statusText.setPadding(0, 35, 0, 25);
+        statusText.setPadding(0, 15, 0, 25);
         layout.addView(statusText);
 
         monitorSwitch = new Switch(this);
@@ -112,11 +206,35 @@ public class MainActivity extends Activity {
                 "monitor_enabled", false
         );
 
+        if (!consentGiven) {
+            enabled = false;
+
+            preferences.edit()
+                    .putBoolean("monitor_enabled", false)
+                    .apply();
+        }
+
         monitorSwitch.setChecked(enabled);
         updateStatus(enabled);
 
         monitorSwitch.setOnCheckedChangeListener(
                 (button, isEnabled) -> {
+
+                    if (isEnabled &&
+                            !preferences.getBoolean(
+                                    "accessibility_consent",
+                                    false)) {
+
+                        monitorSwitch.setChecked(false);
+
+                        Toast.makeText(
+                                this,
+                                "Please accept the Accessibility disclosure first.",
+                                Toast.LENGTH_LONG
+                        ).show();
+
+                        return;
+                    }
 
                     preferences.edit()
                             .putBoolean("monitor_enabled", isEnabled)
@@ -164,6 +282,20 @@ public class MainActivity extends Activity {
 
         if (enabled) {
             scheduleMonitoring();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+
+        if (monitorSwitch != null) {
+            boolean enabled = preferences.getBoolean(
+                    "monitor_enabled", false
+            );
+
+            monitorSwitch.setChecked(enabled);
+            updateStatus(enabled);
         }
     }
 
