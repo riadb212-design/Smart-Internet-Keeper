@@ -9,7 +9,6 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.accessibility.AccessibilityEvent;
@@ -58,6 +57,12 @@ public class InternetAccessibilityService extends AccessibilityService {
         UNKNOWN
     }
 
+    private enum ToggleState {
+        ON,
+        OFF,
+        UNKNOWN
+    }
+
     private NetworkAction pendingAction = NetworkAction.NONE;
 
     // ------------------------------------
@@ -96,16 +101,8 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         if (handler == null || !running) return;
 
-        if ("interval_minutes".equals(key)) {
-
-            handler.removeCallbacks(monitorTask);
-
-            if (isMonitoringAllowed()) {
-                handler.post(monitorTask);
-            }
-        }
-
-        if ("monitor_enabled".equals(key)) {
+        if ("interval_minutes".equals(key)
+                || "monitor_enabled".equals(key)) {
 
             handler.removeCallbacks(monitorTask);
 
@@ -152,12 +149,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 AccessibilityNodeInfo wifiNode =
                         findNetworkToggle(root, false);
 
-                if (wifiNode != null && wifiNode.isClickable()) {
-
-                    wifiNode.performAction(
-                            AccessibilityNodeInfo.ACTION_CLICK
-                    );
-                }
+                clickOnlyIfConfirmedOff(wifiNode);
 
             } else if (pendingAction == NetworkAction.MOBILE) {
 
@@ -170,17 +162,35 @@ public class InternetAccessibilityService extends AccessibilityService {
                 AccessibilityNodeInfo mobileNode =
                         findNetworkToggle(root, true);
 
-                if (mobileNode != null && mobileNode.isClickable()) {
-
-                    mobileNode.performAction(
-                            AccessibilityNodeInfo.ACTION_CLICK
-                    );
-                }
+                clickOnlyIfConfirmedOff(mobileNode);
             }
 
             closeQuickSettingsDelayed();
         }
     };
+
+    // ------------------------------------
+    // Safe click
+    // ------------------------------------
+
+    private void clickOnlyIfConfirmedOff(
+            AccessibilityNodeInfo clickableNode) {
+
+        if (clickableNode == null) return;
+
+        if (!clickableNode.isClickable()) return;
+
+        // Recheck state immediately before clicking.
+        ToggleState state = readNetworkState(clickableNode);
+
+        if (state != ToggleState.OFF) {
+            return;
+        }
+
+        clickableNode.performAction(
+                AccessibilityNodeInfo.ACTION_CLICK
+        );
+    }
 
     // ------------------------------------
     // Service connection
@@ -423,34 +433,34 @@ public class InternetAccessibilityService extends AccessibilityService {
     }
 
     // ------------------------------------
-    // Network control discovery
+    // Find network toggle
     // ------------------------------------
 
     private AccessibilityNodeInfo findNetworkToggle(
+            AccessibilityNodeInfo root,
+            boolean mobile) {
+
+        if (root == null) return null;
+
+        return findNetworkToggleRecursive(root, mobile);
+    }
+
+    private AccessibilityNodeInfo findNetworkToggleRecursive(
             AccessibilityNodeInfo node,
             boolean mobile) {
 
-        return findNetworkToggle(node, mobile, null);
-    }
-
-    private AccessibilityNodeInfo findNetworkToggle(
-            AccessibilityNodeInfo node,
-            boolean mobile,
-            AccessibilityNodeInfo clickableParent) {
-
         if (node == null) return null;
 
-        AccessibilityNodeInfo currentClickable = clickableParent;
+        if (isNetworkNode(node, mobile)) {
 
-        if (node.isClickable()) {
-            currentClickable = node;
-        }
+            AccessibilityNodeInfo clickable =
+                    findClickableAncestor(node);
 
-        if (isNetworkNode(node, mobile)
-                && isExplicitlyOff(node)
-                && currentClickable != null) {
+            if (clickable != null
+                    && readNetworkState(clickable) == ToggleState.OFF) {
 
-            return currentClickable;
+                return clickable;
+            }
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -458,11 +468,7 @@ public class InternetAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
 
             AccessibilityNodeInfo result =
-                    findNetworkToggle(
-                            child,
-                            mobile,
-                            currentClickable
-                    );
+                    findNetworkToggleRecursive(child, mobile);
 
             if (result != null) {
                 return result;
@@ -471,6 +477,32 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         return null;
     }
+
+    // ------------------------------------
+    // Find clickable parent
+    // ------------------------------------
+
+    private AccessibilityNodeInfo findClickableAncestor(
+            AccessibilityNodeInfo node) {
+
+        AccessibilityNodeInfo current = node;
+
+        // Search the node and a limited number of its parents.
+        for (int i = 0; i < 7 && current != null; i++) {
+
+            if (current.isClickable()) {
+                return current;
+            }
+
+            current = current.getParent();
+        }
+
+        return null;
+    }
+
+    // ------------------------------------
+    // Identify Wi-Fi / Mobile Data
+    // ------------------------------------
 
     private boolean isNetworkNode(
             AccessibilityNodeInfo node,
@@ -549,39 +581,130 @@ public class InternetAccessibilityService extends AccessibilityService {
     }
 
     // ------------------------------------
-    // Safe state detection
+    // Read state from node and its parents
     // ------------------------------------
 
-    private boolean isExplicitlyOff(
+    private ToggleState readNetworkState(
             AccessibilityNodeInfo node) {
 
-        if (node.isCheckable()) {
-            return !node.isChecked();
+        if (node == null) {
+            return ToggleState.UNKNOWN;
         }
 
-        if (Build.VERSION.SDK_INT >= 30) {
+        boolean foundOn = false;
+        boolean foundOff = false;
 
-            CharSequence state = node.getStateDescription();
+        AccessibilityNodeInfo current = node;
 
-            if (state != null) {
+        // Check the node and its ancestors.
+        for (int i = 0; i < 7 && current != null; i++) {
 
-                String value = state.toString()
-                        .toLowerCase(Locale.ROOT);
+            ToggleState state = readSingleNodeState(current);
 
-                return value.equals("off")
-                        || value.equals("disabled")
-                        || value.equals("desactivé")
-                        || value.equals("aus")
-                        || value.equals("desligado")
-                        || value.equals("مغلق")
-                        || value.equals("متوقف")
-                        || value.equals("غير مفعل")
-                        || value.equals("desactivado");
+            if (state == ToggleState.ON) {
+                foundOn = true;
+            } else if (state == ToggleState.OFF) {
+                foundOff = true;
             }
+
+            current = current.getParent();
         }
 
-        // Unknown state: never click.
-        return false;
+        // Conflicting state information is unsafe.
+        if (foundOn && foundOff) {
+            return ToggleState.UNKNOWN;
+        }
+
+        if (foundOff) {
+            return ToggleState.OFF;
+        }
+
+        if (foundOn) {
+            return ToggleState.ON;
+        }
+
+        return ToggleState.UNKNOWN;
+    }
+
+    private ToggleState readSingleNodeState(
+            AccessibilityNodeInfo node) {
+
+        if (node == null) {
+            return ToggleState.UNKNOWN;
+        }
+
+        if (node.isCheckable()) {
+
+            return node.isChecked()
+                    ? ToggleState.ON
+                    : ToggleState.OFF;
+        }
+
+        CharSequence description = null;
+
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            description = node.getStateDescription();
+        }
+
+        if (description == null) {
+            description = node.getContentDescription();
+        }
+
+        if (description == null) {
+            return ToggleState.UNKNOWN;
+        }
+
+        String value = description.toString()
+                .trim()
+                .toLowerCase(Locale.ROOT);
+
+        if (isOffText(value)) {
+            return ToggleState.OFF;
+        }
+
+        if (isOnText(value)) {
+            return ToggleState.ON;
+        }
+
+        return ToggleState.UNKNOWN;
+    }
+
+    // ------------------------------------
+    // State text recognition
+    // ------------------------------------
+
+    private boolean isOffText(String value) {
+
+        return value.equals("off")
+                || value.equals("disabled")
+                || value.equals("desactivé")
+                || value.equals("désactivé")
+                || value.equals("aus")
+                || value.equals("desligado")
+                || value.equals("مغلق")
+                || value.equals("متوقف")
+                || value.equals("غير مفعل")
+                || value.equals("غير مفعّل")
+                || value.equals("desactivado")
+                || value.equals("uit")
+                || value.equals("spento")
+                || value.equals("wyłączone");
+    }
+
+    private boolean isOnText(String value) {
+
+        return value.equals("on")
+                || value.equals("enabled")
+                || value.equals("activé")
+                || value.equals("aktiv")
+                || value.equals("ligado")
+                || value.equals("مفعل")
+                || value.equals("مفعّل")
+                || value.equals("نشط")
+                || value.equals("activado")
+                || value.equals("aan")
+                || value.equals("acceso")
+                || value.equals("włączone");
     }
 
     // ------------------------------------
