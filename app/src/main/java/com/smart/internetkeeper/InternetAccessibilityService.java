@@ -11,6 +11,7 @@ import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Build;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -21,11 +22,11 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     private static final String PREFS = "InternetKeeperSettings";
 
-    private static final String LAST_WIFI_ATTEMPT = "last_wifi_attempt";
-    private static final String LAST_MOBILE_ATTEMPT = "last_mobile_attempt";
+    private static final String LAST_WIFI_ATTEMPT =
+            "last_wifi_attempt";
 
-    private static final long RETRY_LIMIT =
-            TimeUnit.MINUTES.toMillis(15);
+    private static final String LAST_MOBILE_ATTEMPT =
+            "last_mobile_attempt";
 
     private static final long PANEL_DELAY = 1500;
     private static final long CLOSE_DELAY = 800;
@@ -59,6 +60,30 @@ public class InternetAccessibilityService extends AccessibilityService {
 
     private NetworkAction pendingAction = NetworkAction.NONE;
 
+    // React immediately when the user changes the interval.
+    private final SharedPreferences.OnSharedPreferenceChangeListener
+            preferenceListener = (sharedPreferences, key) -> {
+
+        if ("interval_minutes".equals(key)
+                && handler != null
+                && running) {
+
+            handler.removeCallbacks(monitorTask);
+            handler.post(monitorTask);
+        }
+
+        if ("monitor_enabled".equals(key)
+                && handler != null
+                && running) {
+
+            handler.removeCallbacks(monitorTask);
+
+            if (isMonitoringAllowed()) {
+                handler.post(monitorTask);
+            }
+        }
+    };
+
     private final Runnable monitorTask = new Runnable() {
         @Override
         public void run() {
@@ -70,10 +95,11 @@ public class InternetAccessibilityService extends AccessibilityService {
             }
 
             int minutes = preferences.getInt(
-                    "interval_minutes", 15
+                    "interval_minutes", 1
             );
 
-            minutes = Math.max(15, minutes);
+            // Keep the selected interval between 1 and 15 minutes.
+            minutes = Math.max(1, Math.min(15, minutes));
 
             handler.postDelayed(
                     this,
@@ -99,7 +125,7 @@ public class InternetAccessibilityService extends AccessibilityService {
                 return;
             }
 
-            // Preserve any working internet connection.
+            // Do not change network controls if internet has recovered.
             if (hasValidatedWifi() || hasValidatedMobile()) {
                 closeQuickSettings();
                 return;
@@ -124,7 +150,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
             } else if (pendingAction == NetworkAction.MOBILE) {
 
-                // Attempt mobile data only when Wi-Fi is ON.
+                // Only consider mobile data when Wi-Fi is confirmed ON.
                 if (getWifiState() != WifiState.ON) {
                     closeQuickSettings();
                     return;
@@ -164,6 +190,10 @@ public class InternetAccessibilityService extends AccessibilityService {
                         Context.WIFI_SERVICE
                 );
 
+        preferences.registerOnSharedPreferenceChangeListener(
+                preferenceListener
+        );
+
         running = true;
 
         registerNetworkMonitoring();
@@ -191,7 +221,7 @@ public class InternetAccessibilityService extends AccessibilityService {
 
         if (waitingForQuickSettings) return;
 
-        // Preserve any connection that already has internet.
+        // Preserve any working internet connection.
         if (hasValidatedWifi() || hasValidatedMobile()) {
             return;
         }
@@ -221,7 +251,7 @@ public class InternetAccessibilityService extends AccessibilityService {
             openQuickSettings(NetworkAction.MOBILE);
         }
 
-        // UNKNOWN: do nothing.
+        // UNKNOWN: do not perform any action.
     }
 
     private WifiState getWifiState() {
@@ -299,11 +329,23 @@ public class InternetAccessibilityService extends AccessibilityService {
     // Retry protection
     // ------------------------------------
 
+    private long getRetryLimit() {
+
+        int minutes = preferences.getInt(
+                "interval_minutes", 1
+        );
+
+        minutes = Math.max(1, Math.min(15, minutes));
+
+        return TimeUnit.MINUTES.toMillis(minutes);
+    }
+
     private boolean wasRecentlyAttempted(String key) {
 
         long last = preferences.getLong(key, 0);
 
-        return System.currentTimeMillis() - last < RETRY_LIMIT;
+        return System.currentTimeMillis() - last
+                < getRetryLimit();
     }
 
     private void saveAttempt(String key) {
@@ -476,7 +518,9 @@ public class InternetAccessibilityService extends AccessibilityService {
         StringBuilder result = new StringBuilder();
 
         CharSequence text = node.getText();
-        CharSequence description = node.getContentDescription();
+
+        CharSequence description =
+                node.getContentDescription();
 
         if (text != null) {
             result.append(text).append(" ");
@@ -500,7 +544,7 @@ public class InternetAccessibilityService extends AccessibilityService {
             return !node.isChecked();
         }
 
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30) {
 
             CharSequence state = node.getStateDescription();
 
@@ -612,6 +656,12 @@ public class InternetAccessibilityService extends AccessibilityService {
     public void onDestroy() {
 
         running = false;
+
+        if (preferences != null) {
+            preferences.unregisterOnSharedPreferenceChangeListener(
+                    preferenceListener
+            );
+        }
 
         if (handler != null) {
 
