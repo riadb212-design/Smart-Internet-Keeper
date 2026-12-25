@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.*;
 
 import androidx.work.Constraints;
@@ -69,98 +70,24 @@ public class MainActivity extends Activity {
 
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(32, 40, 32, 32);
-        layout.setGravity(Gravity.CENTER_HORIZONTAL);
+        layout.setPadding(24, 24, 24, 32);
 
+        // Application title
         TextView title = new TextView(this);
         title.setText("Smart Internet Keeper");
         title.setTextSize(25);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
 
-        TextView disclosure = new TextView(this);
-        disclosure.setText(
-                "ACCESSIBILITY SERVICE DISCLOSURE\n\n" +
-                "This app can use Android Accessibility to attempt " +
-                "to interact with visible network controls when " +
-                "automatic monitoring is enabled and you have " +
-                "given your consent.\n\n" +
-                "The service may inspect visible screen text and " +
-                "interface elements to identify network controls. " +
-                "It may open the Quick Settings panel temporarily " +
-                "and attempt to interact with Wi-Fi or mobile " +
-                "network controls when the required conditions " +
-                "are met.\n\n" +
-                "The service does not send screen content to our " +
-                "servers. Network monitoring information is stored " +
-                "locally on this device.\n\n" +
-                "You can revoke your consent here or disable the " +
-                "Accessibility service at any time in Android Settings.\n\n" +
-                "Android may restrict or prevent some actions."
-        );
-        disclosure.setTextSize(15);
-        disclosure.setPadding(0, 30, 0, 20);
-        layout.addView(disclosure);
-
-        consentCheckBox = new CheckBox(this);
-        consentCheckBox.setText(
-                "I have read and agree to the Accessibility service use."
-        );
-
-        boolean consentGiven = preferences.getBoolean(
-                "accessibility_consent", false
-        );
-
-        consentCheckBox.setChecked(consentGiven);
-        layout.addView(consentCheckBox);
-
-        Button accessibilityButton = new Button(this);
-        accessibilityButton.setText(
-                "Open Accessibility Settings"
-        );
-        layout.addView(accessibilityButton);
-
-        accessibilityButton.setOnClickListener(view -> {
-
-            if (!consentCheckBox.isChecked()) {
-                Toast.makeText(
-                        this,
-                        "Please accept the disclosure first.",
-                        Toast.LENGTH_LONG
-                ).show();
-                return;
-            }
-
-            preferences.edit()
-                    .putBoolean("accessibility_consent", true)
-                    .apply();
-
-            startActivity(
-                    new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            );
-        });
-
-        TextView separator = new TextView(this);
-        separator.setText("--------------------------------");
-        separator.setPadding(0, 20, 0, 20);
-        layout.addView(separator);
-
-        statusText = new TextView(this);
-        statusText.setTextSize(18);
-        statusText.setPadding(0, 15, 0, 25);
-        layout.addView(statusText);
-
-        monitorSwitch = new Switch(this);
-        monitorSwitch.setText("Enable automatic monitoring");
-        layout.addView(monitorSwitch);
-
+        // Monitoring interval appears near the top.
         TextView intervalLabel = new TextView(this);
         intervalLabel.setText("Monitoring interval");
         intervalLabel.setTextSize(18);
-        intervalLabel.setPadding(0, 30, 0, 10);
+        intervalLabel.setPadding(0, 24, 0, 8);
         layout.addView(intervalLabel);
 
         intervalSpinner = new Spinner(this);
+        intervalSpinner.setVisibility(View.VISIBLE);
 
         ArrayAdapter<String> adapter = new ArrayAdapter<>(
                 this,
@@ -178,16 +105,57 @@ public class MainActivity extends Activity {
                 "interval_minutes", 1
         );
 
-        int selectedIndex = 0;
-
-        for (int i = 0; i < intervalValues.length; i++) {
-            if (intervalValues[i] == savedInterval) {
-                selectedIndex = i;
-                break;
-            }
-        }
+        int selectedIndex = Math.max(
+                0, Math.min(14, savedInterval - 1)
+        );
 
         intervalSpinner.setSelection(selectedIndex);
+        layout.addView(
+                intervalSpinner,
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+        );
+
+        intervalSpinner.setOnItemSelectedListener(
+                new AdapterView.OnItemSelectedListener() {
+
+                    @Override
+                    public void onItemSelected(
+                            AdapterView<?> parent,
+                            View view,
+                            int position,
+                            long id) {
+
+                        int minutes = intervalValues[position];
+
+                        preferences.edit()
+                                .putInt("interval_minutes", minutes)
+                                .apply();
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            AdapterView<?> parent) {
+                    }
+                }
+        );
+
+        // Monitoring switch
+        monitorSwitch = new Switch(this);
+        monitorSwitch.setText("Enable automatic monitoring");
+        monitorSwitch.setTextSize(16);
+        monitorSwitch.setPadding(0, 20, 0, 20);
+        layout.addView(monitorSwitch);
+
+        statusText = new TextView(this);
+        statusText.setTextSize(16);
+        layout.addView(statusText);
+
+        boolean consentGiven = preferences.getBoolean(
+                "accessibility_consent", false
+        );
 
         boolean enabled = preferences.getBoolean(
                 "monitor_enabled", false
@@ -195,7 +163,6 @@ public class MainActivity extends Activity {
 
         if (!consentGiven) {
             enabled = false;
-
             preferences.edit()
                     .putBoolean("monitor_enabled", false)
                     .apply();
@@ -203,23 +170,6 @@ public class MainActivity extends Activity {
 
         monitorSwitch.setChecked(enabled);
         updateStatus(enabled);
-
-        consentCheckBox.setOnCheckedChangeListener(
-                (button, checked) -> {
-
-                    preferences.edit()
-                            .putBoolean(
-                                    "accessibility_consent",
-                                    checked
-                            )
-                            .apply();
-
-                    if (!checked) {
-                        monitorSwitch.setChecked(false);
-                        stopMonitoring();
-                    }
-                }
-        );
 
         monitorSwitch.setOnCheckedChangeListener(
                 (button, isEnabled) -> {
@@ -233,7 +183,7 @@ public class MainActivity extends Activity {
 
                         Toast.makeText(
                                 this,
-                                "Please accept the Accessibility disclosure first.",
+                                "Please accept the disclosure first.",
                                 Toast.LENGTH_LONG
                         ).show();
 
@@ -254,33 +204,96 @@ public class MainActivity extends Activity {
                 }
         );
 
-        intervalSpinner.setOnItemSelectedListener(
-                new android.widget.AdapterView.OnItemSelectedListener() {
+        // Accessibility disclosure
+        TextView disclosureTitle = new TextView(this);
+        disclosureTitle.setText(
+                "ACCESSIBILITY SERVICE DISCLOSURE"
+        );
+        disclosureTitle.setTextSize(17);
+        disclosureTitle.setPadding(0, 24, 0, 12);
+        layout.addView(disclosureTitle);
 
-                    @Override
-                    public void onItemSelected(
-                            android.widget.AdapterView<?> parent,
-                            android.view.View view,
-                            int position,
-                            long id) {
+        TextView disclosure = new TextView(this);
+        disclosure.setText(
+                "This app can use Android Accessibility to attempt " +
+                "to interact with visible network controls when " +
+                "automatic monitoring is enabled and you have " +
+                "given your consent.\n\n" +
 
-                        int minutes = intervalValues[position];
+                "The service may inspect visible screen text and " +
+                "interface elements to identify network controls. " +
+                "It may open the Quick Settings panel temporarily " +
+                "and attempt to interact with Wi-Fi or mobile " +
+                "network controls when the required conditions " +
+                "are met.\n\n" +
 
-                        preferences.edit()
-                                .putInt("interval_minutes", minutes)
-                                .apply();
-                    }
+                "The service does not send screen content to our " +
+                "servers. Network monitoring information is stored " +
+                "locally on this device.\n\n" +
 
-                    @Override
-                    public void onNothingSelected(
-                            android.widget.AdapterView<?> parent) {
+                "You can revoke your consent here or disable the " +
+                "Accessibility service at any time in Android Settings.\n\n" +
+
+                "Android may restrict or prevent some actions."
+        );
+        disclosure.setTextSize(15);
+        layout.addView(disclosure);
+
+        // User consent
+        consentCheckBox = new CheckBox(this);
+        consentCheckBox.setText(
+                "I have read and agree to the Accessibility service use."
+        );
+        consentCheckBox.setChecked(consentGiven);
+        consentCheckBox.setPadding(0, 16, 0, 16);
+        layout.addView(consentCheckBox);
+
+        consentCheckBox.setOnCheckedChangeListener(
+                (button, checked) -> {
+
+                    preferences.edit()
+                            .putBoolean(
+                                    "accessibility_consent",
+                                    checked
+                            )
+                            .apply();
+
+                    if (!checked) {
+                        monitorSwitch.setChecked(false);
+                        stopMonitoring();
                     }
                 }
         );
 
-        // Make the entire screen scrollable.
+        // Accessibility settings button
+        Button accessibilityButton = new Button(this);
+        accessibilityButton.setText(
+                "Open Accessibility Settings"
+        );
+        layout.addView(accessibilityButton);
+
+        accessibilityButton.setOnClickListener(view -> {
+
+            if (!consentCheckBox.isChecked()) {
+
+                Toast.makeText(
+                        this,
+                        "Please accept the disclosure first.",
+                        Toast.LENGTH_LONG
+                ).show();
+
+                return;
+            }
+
+            startActivity(
+                    new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            );
+        });
+
+        // Scrollable screen
         ScrollView scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
+        scrollView.setVerticalScrollBarEnabled(true);
         scrollView.addView(layout);
 
         setContentView(scrollView);
@@ -314,8 +327,7 @@ public class MainActivity extends Activity {
                         )
                         .build();
 
-        // WorkManager periodic work cannot be scheduled
-        // more frequently than every 15 minutes.
+        // WorkManager minimum periodic interval is 15 minutes.
         PeriodicWorkRequest periodicRequest =
                 new PeriodicWorkRequest.Builder(
                         InternetMonitorWorker.class,
@@ -332,7 +344,7 @@ public class MainActivity extends Activity {
                         periodicRequest
                 );
 
-        OneTimeWorkRequest initialCheck =
+        OneTimeWorkRequest initialRequest =
                 new OneTimeWorkRequest.Builder(
                         InternetMonitorWorker.class
                 )
@@ -343,7 +355,7 @@ public class MainActivity extends Activity {
                 .enqueueUniqueWork(
                         INITIAL_CHECK_NAME,
                         ExistingWorkPolicy.REPLACE,
-                        initialCheck
+                        initialRequest
                 );
     }
 
