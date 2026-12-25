@@ -59,12 +59,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // لا نحتاج إلى تسجيل أحداث أو عرض معلومات للمستخدم.
+        // لا توجد سجلات أو معلومات ظاهرة.
     }
 
     @Override
     public void onInterrupt() {
-        // لا توجد عملية إضافية عند المقاطعة.
     }
 
     @Override
@@ -73,8 +72,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (KEY_MONITOR.equals(key)) {
             handler.removeCallbacks(monitoringRunnable);
-            handler.removeCallbacksAndMessages(null);
-
             checkInProgress = false;
 
             if (isMonitoringEnabled()) {
@@ -97,11 +94,9 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     private int getIntervalMinutes() {
-        int value = preferences.getInt(
-                KEY_INTERVAL, DEFAULT_INTERVAL);
+        int value = preferences.getInt(KEY_INTERVAL, DEFAULT_INTERVAL);
 
-        return Math.max(MIN_INTERVAL,
-                Math.min(MAX_INTERVAL, value));
+        return Math.max(MIN_INTERVAL, Math.min(MAX_INTERVAL, value));
     }
 
     private void runMonitoring() {
@@ -177,12 +172,7 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     private void inspectNetworkSwitches(int retry) {
-        if (!isMonitoringEnabled()) {
-            finishMonitoringCycle();
-            return;
-        }
-
-        if (hasValidatedInternet()) {
+        if (!isMonitoringEnabled() || hasValidatedInternet()) {
             finishMonitoringCycle();
             return;
         }
@@ -211,39 +201,36 @@ public class InternetAccessibilityService extends AccessibilityService
         boolean mobileIsOn =
                 mobileSwitch != null && mobileSwitch.isChecked();
 
-        // الأولوية لتشغيل Wi-Fi إذا كان متوقفاً.
+        // تشغيل Wi-Fi إذا كان متوقفاً.
         if (wifiSwitch != null && !wifiIsOn) {
-            boolean clicked = clickSwitch(wifiSwitch);
 
-            if (clicked) {
+            if (clickSwitch(wifiSwitch)) {
                 handler.postDelayed(
                         this::checkMobileAfterWifi,
                         3000
                 );
             } else {
-                finishMonitoringCycle();
+                retryOrFinish(retry);
             }
 
             return;
         }
 
-        // إذا كان Wi-Fi يعمل دون إنترنت، نحاول تشغيل بيانات الهاتف.
+        // تشغيل بيانات الهاتف إذا كان Wi-Fi لا يوفر الإنترنت.
         if (mobileSwitch != null && !mobileIsOn) {
-            boolean clicked = clickSwitch(mobileSwitch);
 
-            if (clicked) {
+            if (clickSwitch(mobileSwitch)) {
                 handler.postDelayed(
                         this::finishMonitoringCycle,
-                        1200
+                        1500
                 );
             } else {
-                finishMonitoringCycle();
+                retryOrFinish(retry);
             }
 
             return;
         }
 
-        // كلا المفتاحين يعملان بالفعل.
         finishMonitoringCycle();
     }
 
@@ -269,7 +256,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         handler.postDelayed(
                 this::finishMonitoringCycle,
-                1200
+                1500
         );
     }
 
@@ -308,8 +295,8 @@ public class InternetAccessibilityService extends AccessibilityService
         boolean isSwitch = className != null
                 && className.toString().contains("Switch");
 
-        if (isSwitch && node.isCheckable()
-                && node.isClickable() && node.isEnabled()) {
+        // لم نعد نشترط أن يكون المفتاح نفسه قابلاً للنقر.
+        if (isSwitch && node.isCheckable() && node.isEnabled()) {
 
             String text = getNodeText(node);
 
@@ -360,7 +347,9 @@ public class InternetAccessibilityService extends AccessibilityService
             return value.contains("wi-fi")
                     || value.contains("wifi")
                     || value.contains("واي فاي")
-                    || value.contains("وايفاي");
+                    || value.contains("وايفاي")
+                    || value.contains("wlan")
+                    || value.contains("беспровод");
         }
 
         return value.contains("بيانات الهاتف")
@@ -382,15 +371,47 @@ public class InternetAccessibilityService extends AccessibilityService
                 || value.contains("셀룰러 데이터");
     }
 
+    // الضغط على المفتاح نفسه ثم تجربة العناصر الأب القابلة للنقر.
     private boolean clickSwitch(AccessibilityNodeInfo networkSwitch) {
-        if (networkSwitch == null
-                || !networkSwitch.isEnabled()
-                || !networkSwitch.isClickable()) {
+
+        if (networkSwitch == null || !networkSwitch.isEnabled()) {
             return false;
         }
 
-        return networkSwitch.performAction(
-                AccessibilityNodeInfo.ACTION_CLICK);
+        // المحاولة الأولى: المفتاح نفسه.
+        if (networkSwitch.isClickable()
+                && networkSwitch.performAction(
+                AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true;
+        }
+
+        // المحاولات التالية: العناصر الأب.
+        AccessibilityNodeInfo parent = networkSwitch.getParent();
+
+        int attempts = 0;
+
+        while (parent != null && attempts < 5) {
+
+            if (parent.isEnabled() && parent.isClickable()) {
+
+                if (parent.performAction(
+                        AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true;
+                }
+            }
+
+            AccessibilityNodeInfo next = parent.getParent();
+
+            parent.recycle();
+            parent = next;
+            attempts++;
+        }
+
+        if (parent != null) {
+            parent.recycle();
+        }
+
+        return false;
     }
 
     private void finishMonitoringCycle() {
