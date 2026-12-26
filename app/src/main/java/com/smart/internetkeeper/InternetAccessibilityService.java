@@ -30,12 +30,16 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long PANEL_WAIT = 900;
     private static final long CLICK_WAIT = 700;
 
-    // فحص اتصال Wi-Fi كل ثانية، بحد أقصى 10 ثوانٍ.
+    // فحص اتصال Wi-Fi كل ثانية، بحد أقصى 5 ثوانٍ.
     private static final long CONNECTION_POLL_WAIT = 1000;
-    private static final int MAX_CONNECTION_ATTEMPTS = 10;
+    private static final int MAX_CONNECTION_ATTEMPTS = 5;
 
     // التحقق من تشغيل Wi-Fi قبل متابعة فحص الإنترنت.
     private static final int MAX_WIFI_ENABLE_ATTEMPTS = 3;
+
+    // التحقق من تفعيل بيانات الهاتف وإعادة المحاولة عند الحاجة.
+    private static final int MAX_MOBILE_ENABLE_ATTEMPTS = 3;
+    private static final long MOBILE_VERIFY_WAIT = 700;
 
     private static final long CLOSE_WAIT = 700;
 
@@ -320,7 +324,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
-    // فحص الإنترنت عبر Wi-Fi كل ثانية.
+    // فحص الإنترنت عبر Wi-Fi كل ثانية، لمدة أقصاها 5 ثوانٍ.
     private void verifyWifiConnection(int attempt) {
 
         if (!isMonitoringEnabled()) {
@@ -330,15 +334,15 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // إذا نجح الإنترنت عبر Wi-Fi نتوقف فوراً.
-        // لا نشغل بيانات الهاتف إذا لم تكن هناك حاجة إليها.
+        // حتى إذا نجح الإنترنت عبر Wi-Fi،
+        // يجب تفعيل بيانات الهاتف أيضاً قبل إغلاق اللوحة.
         if (wifiHasInternet) {
-            closeQuickSettings();
+            activateMobileData();
             return;
         }
 
-        // إذا لم ينجح الاتصال بعد 10 محاولات،
-        // نشغل بيانات الهاتف دون إطفاء Wi-Fi.
+        // إذا لم ينجح الاتصال بعد 5 فحوصات،
+        // ننتقل إلى تفعيل بيانات الهاتف.
         if (attempt >= MAX_CONNECTION_ATTEMPTS - 1) {
             activateMobileData();
             return;
@@ -350,7 +354,7 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
-    // تشغيل بيانات الهاتف دون إطفاء Wi-Fi.
+    // بدء تفعيل بيانات الهاتف والتحقق من نجاح العملية.
     private void activateMobileData() {
 
         if (!isMonitoringEnabled()) {
@@ -358,14 +362,107 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // إذا كانت بيانات الهاتف مغلقة يشغلها،
-        // وإذا كانت مفعّلة يتركها كما هي.
-        setSwitchState(SwitchType.MOBILE, true);
+        verifyMobileData(0);
+    }
 
-        handler.postDelayed(
-                this::closeQuickSettings,
-                CLICK_WAIT
-        );
+    // التحقق من حالة بيانات الهاتف وإعادة المحاولة عند الحاجة.
+    private void verifyMobileData(int attempt) {
+
+        if (!isMonitoringEnabled()) {
+            closeQuickSettings();
+            return;
+        }
+
+        // نطلب نافذة محدثة في كل محاولة.
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+
+        if (root == null) {
+
+            if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {
+                handler.postDelayed(
+                        () -> verifyMobileData(attempt + 1),
+                        MOBILE_VERIFY_WAIT
+                );
+            } else {
+                closeQuickSettings();
+            }
+
+            return;
+        }
+
+        AccessibilityNodeInfo target =
+                findNetworkSwitch(root, SwitchType.MOBILE);
+
+        // إذا لم نعثر على مفتاح بيانات الهاتف،
+        // نعيد البحث بعد تحديث النافذة.
+        if (target == null || !target.isCheckable()) {
+
+            if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {
+                handler.postDelayed(
+                        () -> verifyMobileData(attempt + 1),
+                        MOBILE_VERIFY_WAIT
+                );
+            } else {
+                closeQuickSettings();
+            }
+
+            return;
+        }
+
+        // إذا كانت بيانات الهاتف مفعّلة بالفعل،
+        // لا نضغط عليها ونغلق اللوحة.
+        if (target.isChecked()) {
+            closeQuickSettings();
+            return;
+        }
+
+        // بيانات الهاتف مغلقة، نحاول تشغيلها.
+        clickNodeOrParent(target);
+
+        // ننتظر تحديث المفتاح ثم نتحقق من حالته مجدداً.
+        if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {
+
+            handler.postDelayed(
+                    () -> verifyMobileData(attempt + 1),
+                    MOBILE_VERIFY_WAIT
+            );
+
+        } else {
+
+            // بعد آخر محاولة نمنح النظام مهلة لتحديث الحالة.
+            handler.postDelayed(
+                    () -> verifyMobileDataFinalCheck(),
+                    MOBILE_VERIFY_WAIT
+            );
+        }
+    }
+
+    // فحص أخير قبل إغلاق لوحة الاتصال.
+    private void verifyMobileDataFinalCheck() {
+
+        if (!isMonitoringEnabled()) {
+            closeQuickSettings();
+            return;
+        }
+
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+
+        if (root != null) {
+
+            AccessibilityNodeInfo target =
+                    findNetworkSwitch(root, SwitchType.MOBILE);
+
+            if (target != null
+                    && target.isCheckable()
+                    && target.isChecked()) {
+
+                closeQuickSettings();
+                return;
+            }
+        }
+
+        // لا نترك لوحة الاتصال مفتوحة إلى أجل غير محدد.
+        closeQuickSettings();
     }
 
     private enum SwitchType {
@@ -384,7 +481,6 @@ public class InternetAccessibilityService extends AccessibilityService
             if (isWifiEnabled() == desiredState) {
                 return;
             }
-
         }
 
         AccessibilityNodeInfo root =
