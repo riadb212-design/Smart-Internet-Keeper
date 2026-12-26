@@ -30,12 +30,15 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long WAKE_WAIT = 1200;
     private static final long PANEL_WAIT = 900;
 
-    // الانتظار بعد الضغط والتحقق من المفتاح
-    private static final long SWITCH_CHECK_WAIT = 500;
+    // محاولة تشغيل Wi-Fi كل ثانية لمدة 4 ثوانٍ
+    private static final long WIFI_RETRY_INTERVAL = 1000;
+    private static final int WIFI_MAX_SECONDS = 4;
 
+    private static final long SWITCH_CHECK_WAIT = 500;
     private static final long SWITCH_RETRY_WAIT = 1500;
     private static final int MAX_CHECKS_AFTER_CLICK = 4;
     private static final int MAX_SWITCH_ATTEMPTS = 30;
+
     private static final long CLOSE_WAIT = 700;
 
     private final Handler handler =
@@ -201,7 +204,7 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     // =========================================
-    // إيقاظ الشاشة وفتح اللوحة
+    // إيقاظ الشاشة وفتح لوحة الاتصال
     // =========================================
 
     private void wakeScreenAndOpenPanel() {
@@ -271,18 +274,52 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        ensureSwitchEnabled(
-                SwitchType.WIFI,
-                this::activateMobileSecond,
-                false,
-                0,
-                0
+        // تبدأ دورة المحاولات من الثانية صفر.
+        checkWifiActivation(0);
+    }
+
+    // =========================================
+    // فحص Wi-Fi والضغط عليه كل ثانية
+    // =========================================
+
+    private void checkWifiActivation(int elapsedSeconds) {
+
+        if (!isMonitoringEnabled()) {
+            closeQuickSettings();
+            return;
+        }
+
+        // قراءة حالة Wi-Fi من جديد في كل محاولة.
+        Boolean wifiState = getSwitchState(SwitchType.WIFI);
+
+        // أصبح Wi-Fi أزرق: ننتقل مباشرة إلى بيانات الهاتف.
+        if (Boolean.TRUE.equals(wifiState)) {
+            activateMobileSecond();
+            return;
+        }
+
+        // انتهت مهلة الأربع ثواني ولم يعمل Wi-Fi.
+        if (elapsedSeconds >= WIFI_MAX_SECONDS) {
+            closeQuickSettings();
+            return;
+        }
+
+        // إذا كان المفتاح أبيض نضغط عليه.
+        // إذا لم نعثر عليه نعيد الفحص في الثانية التالية.
+        if (Boolean.FALSE.equals(wifiState)) {
+            clickNetworkSwitch(SwitchType.WIFI);
+        }
+
+        // إعادة الفحص بعد ثانية واحدة.
+        handler.postDelayed(
+                () -> checkWifiActivation(elapsedSeconds + 1),
+                WIFI_RETRY_INTERVAL
         );
     }
 
     // =========================================
     // المرحلة الثانية: تشغيل بيانات الهاتف
-    // لا يتم الوصول إليها إلا بعد نجاح Wi-Fi
+    // لا نصل إليها إلا بعد نجاح Wi-Fi
     // =========================================
 
     private void activateMobileSecond() {
@@ -302,7 +339,7 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     // =========================================
-    // التأكد من تشغيل المفتاح
+    // التأكد من تشغيل بيانات الهاتف
     // =========================================
 
     private void ensureSwitchEnabled(
@@ -318,22 +355,17 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         if (attempts >= MAX_SWITCH_ATTEMPTS) {
-
-            // لا نشغل بيانات الهاتف إذا فشل Wi-Fi.
             closeQuickSettings();
             return;
         }
 
         Boolean state = getSwitchState(type);
 
-        // المفتاح أصبح أزرق أو كان مفعلاً أصلاً.
         if (Boolean.TRUE.equals(state)) {
-
             onComplete.run();
             return;
         }
 
-        // لم يتم العثور على المفتاح.
         if (state == null) {
 
             handler.postDelayed(
@@ -348,7 +380,6 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // المفتاح أبيض: نضغط عليه.
         if (!clickSent) {
 
             boolean clicked = clickNetworkSwitch(type);
@@ -365,7 +396,6 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // تم الضغط: ننتظر تحديث الحالة ونعيد قراءتها.
         if (checksAfterClick < MAX_CHECKS_AFTER_CLICK) {
 
             handler.postDelayed(
@@ -380,7 +410,6 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // لم يصبح أزرق بعد؛ نعيد المحاولة.
         handler.postDelayed(
                 () -> ensureSwitchEnabled(
                         type,
@@ -567,7 +596,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return false;
         }
 
-        // إذا كان مفعلاً فلا نضغط عليه.
+        // لا نضغط على مفتاح مفعّل حتى لا نطفئه.
         if (target.isChecked()) {
             return true;
         }
@@ -649,7 +678,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         releaseScreenWakeLock();
 
-        // الفحص يتم بعد إغلاق اللوحة فقط.
         inspectNetworks();
 
         scheduleNextCheck();
@@ -703,7 +731,6 @@ public class InternetAccessibilityService extends AccessibilityService
         releaseScreenWakeLock();
 
         if (preferences != null) {
-
             preferences.unregisterOnSharedPreferenceChangeListener(this);
         }
 
