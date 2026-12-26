@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.view.accessibility.AccessibilityEvent;
@@ -30,9 +31,11 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long WAKE_WAIT = 1200;
     private static final long PANEL_WAIT = 900;
 
-    // محاولة تشغيل Wi-Fi كل ثانية لمدة 4 ثوانٍ
-    private static final long WIFI_RETRY_INTERVAL = 1000;
-    private static final int WIFI_MAX_SECONDS = 4;
+    // مهلة Wi-Fi الحقيقية: أربع ثوانٍ
+    private static final long WIFI_TIMEOUT = 4000;
+
+    // إعادة فحص Wi-Fi كل ثانية
+    private static final long WIFI_PRESS_INTERVAL = 1000;
 
     private static final long SWITCH_CHECK_WAIT = 500;
     private static final long SWITCH_RETRY_WAIT = 1500;
@@ -56,6 +59,9 @@ public class InternetAccessibilityService extends AccessibilityService
     private boolean panelOpenedByApp = false;
     private boolean waitingForConnection = false;
     private boolean closingPanel = false;
+
+    // وقت بداية محاولة تشغيل Wi-Fi
+    private long wifiStartTime = 0;
 
     private final Runnable monitoringRunnable =
             this::runMonitoring;
@@ -274,52 +280,64 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // تبدأ دورة المحاولات من الثانية صفر.
-        checkWifiActivation(0);
+        // تسجيل وقت البداية الحقيقي
+        wifiStartTime = SystemClock.elapsedRealtime();
+
+        checkWifiDuringFourSeconds();
     }
 
     // =========================================
-    // فحص Wi-Fi والضغط عليه كل ثانية
+    // مراقبة Wi-Fi خلال أربع ثوانٍ
     // =========================================
 
-    private void checkWifiActivation(int elapsedSeconds) {
+    private void checkWifiDuringFourSeconds() {
 
         if (!isMonitoringEnabled()) {
             closeQuickSettings();
             return;
         }
 
-        // قراءة حالة Wi-Fi من جديد في كل محاولة.
+        // قراءة حالة المفتاح في كل مرة
         Boolean wifiState = getSwitchState(SwitchType.WIFI);
 
-        // أصبح Wi-Fi أزرق: ننتقل مباشرة إلى بيانات الهاتف.
+        // إذا أصبح أزرق نتوقف فوراً وننتقل للهاتف
         if (Boolean.TRUE.equals(wifiState)) {
             activateMobileSecond();
             return;
         }
 
-        // انتهت مهلة الأربع ثواني ولم يعمل Wi-Fi.
-        if (elapsedSeconds >= WIFI_MAX_SECONDS) {
+        // حساب الوقت المنقضي فعلياً
+        long elapsed =
+                SystemClock.elapsedRealtime() - wifiStartTime;
+
+        // انتهت الأربع ثواني دون نجاح
+        if (elapsed >= WIFI_TIMEOUT) {
             closeQuickSettings();
             return;
         }
 
-        // إذا كان المفتاح أبيض نضغط عليه.
-        // إذا لم نعثر عليه نعيد الفحص في الثانية التالية.
+        // إذا كان أبيض نضغط عليه
         if (Boolean.FALSE.equals(wifiState)) {
             clickNetworkSwitch(SwitchType.WIFI);
         }
 
-        // إعادة الفحص بعد ثانية واحدة.
+        // إعادة الفحص كل ثانية مع احترام المهلة
+        long remaining = WIFI_TIMEOUT - elapsed;
+
+        long delay = Math.min(
+                WIFI_PRESS_INTERVAL,
+                remaining
+        );
+
         handler.postDelayed(
-                () -> checkWifiActivation(elapsedSeconds + 1),
-                WIFI_RETRY_INTERVAL
+                this::checkWifiDuringFourSeconds,
+                delay
         );
     }
 
     // =========================================
     // المرحلة الثانية: تشغيل بيانات الهاتف
-    // لا نصل إليها إلا بعد نجاح Wi-Fi
+    // بعد التأكد من نجاح Wi-Fi فقط
     // =========================================
 
     private void activateMobileSecond() {
@@ -596,7 +614,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return false;
         }
 
-        // لا نضغط على مفتاح مفعّل حتى لا نطفئه.
+        // لا نضغط إذا كان المفتاح مفعلاً
         if (target.isChecked()) {
             return true;
         }
