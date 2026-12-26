@@ -2,23 +2,17 @@
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
-import android.content.ContentValues;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.Uri;
-import android.os.Environment;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.provider.MediaStore;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityEvent;
 
-import java.io.OutputStream;
-import java.text.SimpleDateFormat;
-import java.util.Date;
 import java.util.Locale;
 
 public class InternetAccessibilityService extends AccessibilityService
@@ -36,8 +30,12 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long PANEL_WAIT = 900;
     private static final long CLICK_WAIT = 700;
 
+    // فحص اتصال Wi-Fi كل ثانية، بحد أقصى 10 ثوانٍ.
     private static final long CONNECTION_POLL_WAIT = 1000;
     private static final int MAX_CONNECTION_ATTEMPTS = 10;
+
+    // التحقق من تشغيل Wi-Fi قبل متابعة فحص الإنترنت.
+    private static final int MAX_WIFI_ENABLE_ATTEMPTS = 3;
 
     private static final long CLOSE_WAIT = 700;
 
@@ -45,6 +43,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
+    private WifiManager wifiManager;
     private PowerManager powerManager;
     private PowerManager.WakeLock screenWakeLock;
 
@@ -66,6 +65,9 @@ public class InternetAccessibilityService extends AccessibilityService
 
         connectivityManager = (ConnectivityManager)
                 getSystemService(CONNECTIVITY_SERVICE);
+
+        wifiManager = (WifiManager)
+                getApplicationContext().getSystemService(WIFI_SERVICE);
 
         powerManager = (PowerManager)
                 getSystemService(POWER_SERVICE);
@@ -106,8 +108,10 @@ public class InternetAccessibilityService extends AccessibilityService
             handler.removeCallbacksAndMessages(null);
             releaseScreenWakeLock();
 
+            waitingForConnection = false;
+            panelOpenedByApp = false;
+
             if (isMonitoringEnabled() && serviceReady) {
-                waitingForConnection = false;
                 handler.post(monitoringRunnable);
             }
         }
@@ -137,6 +141,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
+        // إذا كان الإنترنت موجوداً فلا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -247,7 +252,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
-    // بدء التشخيص ثم محاولة تشغيل Wi-Fi.
+    // محاولة تشغيل Wi-Fi والتحقق من حالته الحقيقية.
     private void applyNetworkSettings() {
 
         if (!isMonitoringEnabled()) {
@@ -255,15 +260,64 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // حفظ معلومات عناصر لوحة الاتصال قبل الضغط.
-        saveAccessibilityDiagnostic();
-
+        // لا نعتمد على isChecked الخاص بمفتاح Wi-Fi.
         setSwitchState(SwitchType.WIFI, true);
 
         handler.postDelayed(
-                () -> verifyWifiConnection(0),
-                CONNECTION_POLL_WAIT
+                () -> verifyWifiEnabled(0),
+                CLICK_WAIT
         );
+    }
+
+    // التحقق من تشغيل Wi-Fi بواسطة WifiManager.
+    private void verifyWifiEnabled(int attempt) {
+
+        if (!isMonitoringEnabled()) {
+            closeQuickSettings();
+            return;
+        }
+
+        boolean enabled = isWifiEnabled();
+
+        if (enabled) {
+
+            // أصبح Wi-Fi مفعلاً، نبدأ فحص الإنترنت.
+            handler.postDelayed(
+                    () -> verifyWifiConnection(0),
+                    CONNECTION_POLL_WAIT
+            );
+
+            return;
+        }
+
+        // إذا لم يعمل Wi-Fi، نعيد محاولة الضغط.
+        if (attempt < MAX_WIFI_ENABLE_ATTEMPTS - 1) {
+
+            setSwitchState(SwitchType.WIFI, true);
+
+            handler.postDelayed(
+                    () -> verifyWifiEnabled(attempt + 1),
+                    CLICK_WAIT
+            );
+
+            return;
+        }
+
+        // تعذر تشغيل Wi-Fi بعد المحاولات.
+        // ننتقل إلى بيانات الهاتف دون إطفاء Wi-Fi.
+        activateMobileData();
+    }
+
+    // قراءة حالة Wi-Fi الحقيقية.
+    private boolean isWifiEnabled() {
+
+        if (wifiManager == null) return false;
+
+        try {
+            return wifiManager.isWifiEnabled();
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     // فحص الإنترنت عبر Wi-Fi كل ثانية.
@@ -276,11 +330,15 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
+        // إذا نجح الإنترنت عبر Wi-Fi نتوقف فوراً.
+        // لا نشغل بيانات الهاتف إذا لم تكن هناك حاجة إليها.
         if (wifiHasInternet) {
-            activateMobileData();
+            closeQuickSettings();
             return;
         }
 
+        // إذا لم ينجح الاتصال بعد 10 محاولات،
+        // نشغل بيانات الهاتف دون إطفاء Wi-Fi.
         if (attempt >= MAX_CONNECTION_ATTEMPTS - 1) {
             activateMobileData();
             return;
@@ -300,6 +358,8 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
+        // إذا كانت بيانات الهاتف مغلقة يشغلها،
+        // وإذا كانت مفعّلة يتركها كما هي.
         setSwitchState(SwitchType.MOBILE, true);
 
         handler.postDelayed(
@@ -317,6 +377,16 @@ public class InternetAccessibilityService extends AccessibilityService
             SwitchType type,
             boolean desiredState) {
 
+        // بالنسبة إلى Wi-Fi نقرأ الحالة الحقيقية
+        // ولا نعتمد على Accessibility isChecked().
+        if (type == SwitchType.WIFI) {
+
+            if (isWifiEnabled() == desiredState) {
+                return;
+            }
+
+        }
+
         AccessibilityNodeInfo root =
                 getRootInActiveWindow();
 
@@ -327,7 +397,16 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (target == null || !target.isCheckable()) return;
 
-        if (target.isChecked() != desiredState) {
+        // بيانات الهاتف تبقى على طريقة القراءة الأصلية.
+        if (type == SwitchType.MOBILE) {
+
+            if (target.isChecked() != desiredState) {
+                clickNodeOrParent(target);
+            }
+
+        } else {
+
+            // Wi-Fi: لا نستخدم target.isChecked().
             clickNodeOrParent(target);
         }
     }
@@ -410,147 +489,6 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         return false;
-    }
-
-    // إنشاء تقرير تشخيص عناصر لوحة الاتصال.
-    private void saveAccessibilityDiagnostic() {
-
-        StringBuilder report = new StringBuilder();
-
-        report.append("SMART INTERNET KEEPER\n");
-        report.append("ACCESSIBILITY DIAGNOSTIC\n");
-
-        report.append("Date: ")
-                .append(new SimpleDateFormat(
-                        "yyyy-MM-dd HH:mm:ss",
-                        Locale.US
-                ).format(new Date()))
-                .append("\n");
-
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-
-        if (root == null) {
-
-            report.append("ROOT_STATUS: UNAVAILABLE\n");
-
-        } else {
-
-            report.append("ROOT_STATUS: AVAILABLE\n");
-
-            report.append("PACKAGE: ")
-                    .append(root.getPackageName())
-                    .append("\n");
-
-            report.append("\nMATCHED NETWORK ELEMENTS\n");
-
-            appendDiagnosticNodes(root, report, 0);
-        }
-
-        try {
-
-            ContentValues values = new ContentValues();
-
-            String fileName = "ACCESSIBILITY_DIAGNOSTIC_"
-                    + System.currentTimeMillis() + ".txt";
-
-            values.put(
-                    MediaStore.MediaColumns.DISPLAY_NAME,
-                    fileName
-            );
-
-            values.put(
-                    MediaStore.MediaColumns.MIME_TYPE,
-                    "text/plain"
-            );
-
-            values.put(
-                    MediaStore.MediaColumns.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS
-            );
-
-            Uri uri = getContentResolver().insert(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                    values
-            );
-
-            if (uri == null) return;
-
-            try (OutputStream output =
-                         getContentResolver().openOutputStream(uri)) {
-
-                if (output != null) {
-                    output.write(report.toString().getBytes(
-                            java.nio.charset.StandardCharsets.UTF_8
-                    ));
-                    output.flush();
-                }
-            }
-
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void appendDiagnosticNodes(
-            AccessibilityNodeInfo node,
-            StringBuilder report,
-            int depth) {
-
-        if (node == null || depth > 20) return;
-
-        CharSequence className = node.getClassName();
-        CharSequence text = node.getText();
-        CharSequence description = node.getContentDescription();
-        CharSequence packageName = node.getPackageName();
-
-        String viewId = "";
-
-        try {
-            viewId = node.getViewIdResourceName();
-        } catch (Exception ignored) {
-        }
-
-        report.append("\n");
-
-        for (int i = 0; i < depth; i++) {
-            report.append("  ");
-        }
-
-        report.append("ELEMENT\n");
-
-        report.append("CLASS: ")
-                .append(className).append("\n");
-
-        report.append("TEXT: ")
-                .append(text).append("\n");
-
-        report.append("DESCRIPTION: ")
-                .append(description).append("\n");
-
-        report.append("PACKAGE: ")
-                .append(packageName).append("\n");
-
-        report.append("VIEW_ID: ")
-                .append(viewId).append("\n");
-
-        report.append("CHECKABLE: ")
-                .append(node.isCheckable()).append("\n");
-
-        report.append("CHECKED: ")
-                .append(node.isChecked()).append("\n");
-
-        report.append("CLICKABLE: ")
-                .append(node.isClickable()).append("\n");
-
-        report.append("ENABLED: ")
-                .append(node.isEnabled()).append("\n");
-
-        for (int i = 0; i < node.getChildCount(); i++) {
-            appendDiagnosticNodes(
-                    node.getChild(i),
-                    report,
-                    depth + 1
-            );
-        }
     }
 
     private void closeQuickSettings() {
