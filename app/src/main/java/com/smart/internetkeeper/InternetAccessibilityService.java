@@ -28,14 +28,9 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long WAKE_WAIT = 1200;
     private static final long PANEL_WAIT = 900;
 
-    // الانتظار بعد تشغيل Wi-Fi
-    private static final long WIFI_WAIT = 3000;
-
     private static final long SWITCH_CHECK_WAIT = 500;
     private static final long SWITCH_RETRY_WAIT = 1500;
     private static final int MAX_CHECKS_AFTER_CLICK = 4;
-
-    // أقصى مدة للبحث عن المفتاح
     private static final int MAX_SWITCH_ATTEMPTS = 30;
 
     private static final long CLOSE_WAIT = 700;
@@ -168,13 +163,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // إذا وجد الإنترنت لا نغيّر أي مفتاح.
         if (wifiHasInternet || mobileHasInternet) {
             scheduleNextCheck();
             return;
         }
 
-        // لا يوجد إنترنت: نفتح لوحة الاتصال.
         wakeScreenAndOpenPanel();
     }
 
@@ -296,38 +289,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
         ensureSwitchEnabled(
                 SwitchType.WIFI,
-                this::waitAfterWifi,
+                this::activateMobileSecond,
                 false,
                 0,
                 0
         );
-    }
-
-    // =========================================
-    // الانتظار 3 ثوانٍ وفحص الإنترنت
-    // =========================================
-
-    private void waitAfterWifi() {
-
-        if (!isMonitoringEnabled()) {
-            closeQuickSettings();
-            return;
-        }
-
-        handler.postDelayed(() -> {
-
-            if (!isMonitoringEnabled()) {
-                closeQuickSettings();
-                return;
-            }
-
-            // نفحص الإنترنت بعد تشغيل Wi-Fi.
-            // سواء وجدنا الإنترنت أم لا، ننتقل لتشغيل بيانات الهاتف.
-            inspectNetworks();
-
-            activateMobileSecond();
-
-        }, WIFI_WAIT);
     }
 
     // =========================================
@@ -367,8 +333,6 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         if (attempts >= MAX_SWITCH_ATTEMPTS) {
-            // إذا تعذر العثور على المفتاح بعد عدة محاولات
-            // نغلق اللوحة ونترك المراقبة تعيد المحاولة لاحقاً.
             closeQuickSettings();
             return;
         }
@@ -381,7 +345,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // لم يتم العثور على المفتاح أو تعذرت قراءة حالته.
+        // لم يتم العثور على المفتاح.
         if (state == null) {
 
             handler.postDelayed(
@@ -417,7 +381,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // ننتظر تحديث حالة المفتاح بعد الضغط.
+        // التحقق من تغير الحالة بعد الضغط.
         if (checksAfterClick < MAX_CHECKS_AFTER_CLICK) {
 
             handler.postDelayed(
@@ -434,7 +398,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // لم يتغير المفتاح: نعيد محاولة الضغط.
+        // إذا لم يتغير المفتاح نعيد المحاولة.
         handler.postDelayed(
                 () -> ensureSwitchEnabled(
                         type,
@@ -494,6 +458,14 @@ public class InternetAccessibilityService extends AccessibilityService
             return true;
         }
 
+        // الضغط مباشرة على مفتاح Wi-Fi أو بيانات الهاتف.
+        if (target.isClickable()) {
+
+            return target.performAction(
+                    AccessibilityNodeInfo.ACTION_CLICK
+            );
+        }
+
         return clickNodeOrParent(target);
     }
 
@@ -528,11 +500,26 @@ public class InternetAccessibilityService extends AccessibilityService
             return null;
         }
 
-        boolean possibleSwitch =
-                node.isCheckable() || isSwitchClass(node);
+        // Wi-Fi: نبحث عن Switch نفسه ووصفه يحتوي Wi-Fi.
+        if (type == SwitchType.WIFI) {
 
-        if (possibleSwitch && matchesNetworkLabel(node, type)) {
-            return node;
+            if (node.isCheckable()
+                    && isSwitchClass(node)
+                    && isWifiDescription(node)) {
+
+                return node;
+            }
+
+        } else {
+
+            boolean possibleSwitch =
+                    node.isCheckable() || isSwitchClass(node);
+
+            if (possibleSwitch
+                    && matchesNetworkLabel(node, SwitchType.MOBILE)) {
+
+                return node;
+            }
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -551,6 +538,37 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     // =========================================
+    // تحديد مفتاح Wi-Fi من الوصف
+    // =========================================
+
+    private boolean isWifiDescription(
+            AccessibilityNodeInfo node) {
+
+        if (node == null) {
+            return false;
+        }
+
+        String description =
+                node.getContentDescription() == null
+                        ? ""
+                        : node.getContentDescription()
+                        .toString()
+                        .toLowerCase(Locale.ROOT)
+                        .replace("\u200e", "")
+                        .replace("\u200f", "")
+                        .replace("\u202a", "")
+                        .replace("\u202b", "")
+                        .replace("\u202c", "")
+                        .trim();
+
+        return description.contains("wi-fi")
+                || description.contains("wifi")
+                || description.contains("واي فاي")
+                || description.contains("واي-فاي")
+                || description.contains("الواي فاي");
+    }
+
+    // =========================================
     // مطابقة اسم المفتاح
     // =========================================
 
@@ -566,7 +584,6 @@ public class InternetAccessibilityService extends AccessibilityService
             return true;
         }
 
-        // البحث في الأبناء.
         for (int i = 0; i < node.getChildCount(); i++) {
 
             AccessibilityNodeInfo child = node.getChild(i);
@@ -576,7 +593,6 @@ public class InternetAccessibilityService extends AccessibilityService
             }
         }
 
-        // البحث في العنصر الأب.
         AccessibilityNodeInfo parent = node.getParent();
 
         if (parent != null) {
@@ -585,7 +601,6 @@ public class InternetAccessibilityService extends AccessibilityService
                 return true;
             }
 
-            // البحث في العناصر المجاورة ضمن مجموعة صغيرة.
             int childCount = parent.getChildCount();
 
             if (childCount > 0 && childCount <= 3) {
@@ -627,8 +642,8 @@ public class InternetAccessibilityService extends AccessibilityService
 
         String description =
                 node.getContentDescription() == null
-                ? ""
-                : node.getContentDescription().toString();
+                        ? ""
+                        : node.getContentDescription().toString();
 
         return text + " " + description;
     }
@@ -675,7 +690,7 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     // =========================================
-    // الضغط على المفتاح أو العنصر الأب
+    // الضغط على العنصر الأب عند الضرورة
     // =========================================
 
     private boolean clickNodeOrParent(
@@ -749,18 +764,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
         releaseScreenWakeLock();
 
-        // الفحص يتم بعد إغلاق اللوحة فقط.
         inspectNetworks();
 
         if (wifiHasInternet || mobileHasInternet) {
-
-            // الإنترنت موجود: لا نغيّر أي مفتاح.
             scheduleNextCheck();
-
         } else {
-
-            // الإنترنت غير موجود:
-            // نعيد المحاولة في دورة المراقبة القادمة.
             scheduleNextCheck();
         }
     }
