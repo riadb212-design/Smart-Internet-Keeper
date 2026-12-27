@@ -2,6 +2,8 @@
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -17,9 +19,6 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityEvent;
-
-import android.app.AlarmManager;
-import android.app.PendingIntent;
 
 import java.util.Locale;
 
@@ -114,6 +113,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // استقبال أمر الفحص القادم من المنبه.
     private void registerWakeReceiver() {
 
         wakeReceiver = new BroadcastReceiver() {
@@ -128,7 +128,7 @@ public class InternetAccessibilityService extends AccessibilityService
                     return;
                 }
 
-                // لا نقطع عملية تشغيل الشبكتين إذا كانت جارية.
+                // لا نبدأ دورة جديدة أثناء تشغيل الشبكتين.
                 if (waitingForConnection) {
                     return;
                 }
@@ -206,6 +206,7 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
+    // جدولة منبه جديد.
     private void scheduleWakeAlarm() {
 
         if (alarmManager == null || !isMonitoringEnabled()) {
@@ -228,8 +229,8 @@ public class InternetAccessibilityService extends AccessibilityService
 
             long delay = getIntervalMinutes() * 60L * 1000L;
 
-            long triggerAt = android.os.SystemClock.elapsedRealtime()
-                    + delay;
+            long triggerAt =
+                    android.os.SystemClock.elapsedRealtime() + delay;
 
             alarmManager.setAndAllowWhileIdle(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
@@ -241,6 +242,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // إلغاء المنبه عند إيقاف المراقبة.
     private void cancelWakeAlarm() {
 
         try {
@@ -267,6 +269,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // بداية فحص الإنترنت.
     private void runMonitoring() {
 
         if (!serviceReady || !isMonitoringEnabled()) {
@@ -282,8 +285,6 @@ public class InternetAccessibilityService extends AccessibilityService
         // إذا كان الإنترنت موجوداً فلا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
-            waitingForConnection = false;
-
             if (panelOpenedByApp) {
                 closeQuickSettings();
             } else {
@@ -293,9 +294,11 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
+        // الإنترنت غير موجود، نبدأ عملية التشغيل.
         wakeScreenAndOpenPanel();
     }
 
+    // فحص الشبكات المتصلة بالإنترنت.
     private void inspectNetworks() {
 
         wifiHasInternet = false;
@@ -335,6 +338,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // إيقاظ الشاشة وفتح لوحة الاتصال.
     private void wakeScreenAndOpenPanel() {
 
         if (screenWakeLock == null) {
@@ -387,6 +391,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // بدء تشغيل Wi-Fi.
     private void applyNetworkSettings() {
 
         if (!isMonitoringEnabled()) {
@@ -402,6 +407,7 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
+    // التحقق من تشغيل Wi-Fi.
     private void verifyWifiEnabled(int attempt) {
 
         if (!isMonitoringEnabled()) {
@@ -447,6 +453,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // فحص الإنترنت عبر Wi-Fi لمدة أقصاها خمس ثوانٍ.
     private void verifyWifiConnection(int attempt) {
 
         if (!isMonitoringEnabled()) {
@@ -472,6 +479,7 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
+    // بدء تفعيل بيانات الهاتف.
     private void activateMobileData() {
 
         if (!isMonitoringEnabled()) {
@@ -482,6 +490,7 @@ public class InternetAccessibilityService extends AccessibilityService
         verifyMobileData(0);
     }
 
+    // التحقق من حالة بيانات الهاتف.
     private void verifyMobileData(int attempt) {
 
         if (!isMonitoringEnabled()) {
@@ -522,6 +531,7 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
+        // إذا كانت بيانات الهاتف مفعلة، لا نضغط عليها.
         if (target.isChecked()) {
             closeQuickSettings();
             return;
@@ -545,6 +555,7 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // الفحص الأخير لبيانات الهاتف.
     private void verifyMobileDataFinalCheck() {
 
         if (!isMonitoringEnabled()) {
@@ -576,6 +587,7 @@ public class InternetAccessibilityService extends AccessibilityService
         MOBILE
     }
 
+    // الضغط على مفتاح الشبكة.
     private void setSwitchState(
             SwitchType type,
             boolean desiredState) {
@@ -604,10 +616,12 @@ public class InternetAccessibilityService extends AccessibilityService
 
         } else {
 
+            // لا نعتمد على isChecked في Wi-Fi.
             clickNodeOrParent(target);
         }
     }
 
+    // البحث عن مفتاح الشبكة.
     private AccessibilityNodeInfo findNetworkSwitch(
             AccessibilityNodeInfo node,
             SwitchType type) {
@@ -688,6 +702,7 @@ public class InternetAccessibilityService extends AccessibilityService
         return false;
     }
 
+    // إغلاق لوحة الاتصال بعد انتهاء العملية.
     private void closeQuickSettings() {
 
         if (!panelOpenedByApp) {
@@ -735,12 +750,21 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    // إعادة الفحص بواسطة Handler والمنبه معاً.
     private void scheduleNextCheck() {
 
         handler.removeCallbacks(monitoringRunnable);
 
         if (serviceReady && isMonitoringEnabled()) {
+
+            long delay = getIntervalMinutes() * 60L * 1000L;
+
+            // الفحص الدوري عندما تكون الخدمة تعمل.
+            handler.postDelayed(monitoringRunnable, delay);
+
+            // محاولة إيقاظ الهاتف أثناء السكون.
             scheduleWakeAlarm();
+
         } else {
             cancelWakeAlarm();
         }
