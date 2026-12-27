@@ -1,20 +1,25 @@
+
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
-import android.app.AlarmManager;
-import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityEvent;
+
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 
 import java.util.Locale;
 
@@ -24,6 +29,9 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final String PREFS_NAME = "InternetKeeperSettings";
     private static final String KEY_MONITOR = "monitor_enabled";
     private static final String KEY_INTERVAL = "interval_minutes";
+
+    public static final String ACTION_WAKE_AND_CHECK =
+            "com.smart.internetkeeper.WAKE_AND_CHECK";
 
     private static final int DEFAULT_INTERVAL = 1;
     private static final int MIN_INTERVAL = 1;
@@ -43,18 +51,14 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private static final long CLOSE_WAIT = 700;
 
-    // اختبار إيقاظ الشاشة بعد دقيقة.
-    private static final long SCREEN_WAKE_TEST_DELAY = 60000;
-
-    // وضع الاختبار: لا تشغّل الشبكات ولا تفتح لوحة الاتصال.
-    private static final boolean SCREEN_WAKE_TEST_ONLY = true;
-
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
     private WifiManager wifiManager;
     private PowerManager powerManager;
+    private AlarmManager alarmManager;
+
     private PowerManager.WakeLock screenWakeLock;
 
     private boolean serviceReady = false;
@@ -63,6 +67,9 @@ public class InternetAccessibilityService extends AccessibilityService
 
     private boolean panelOpenedByApp = false;
     private boolean waitingForConnection = false;
+    private boolean wakeReceiverRegistered = false;
+
+    private BroadcastReceiver wakeReceiver;
 
     private final Runnable monitoringRunnable = this::runMonitoring;
 
@@ -82,6 +89,9 @@ public class InternetAccessibilityService extends AccessibilityService
         powerManager = (PowerManager)
                 getSystemService(POWER_SERVICE);
 
+        alarmManager = (AlarmManager)
+                getSystemService(ALARM_SERVICE);
+
         if (powerManager != null) {
             screenWakeLock = powerManager.newWakeLock(
                     PowerManager.SCREEN_BRIGHT_WAKE_LOCK
@@ -92,74 +102,60 @@ public class InternetAccessibilityService extends AccessibilityService
             screenWakeLock.setReferenceCounted(false);
         }
 
+        registerWakeReceiver();
+
         serviceReady = true;
 
-        if (SCREEN_WAKE_TEST_ONLY) {
-            if (isMonitoringEnabled()) {
-                scheduleScreenWakeTest();
-            }
-            return;
-        }
-
         if (isMonitoringEnabled()) {
+            scheduleWakeAlarm();
             handler.post(monitoringRunnable);
+        } else {
+            cancelWakeAlarm();
         }
     }
 
-    // جدولة اختبار إضاءة الشاشة بعد دقيقة.
-    private void scheduleScreenWakeTest() {
+    private void registerWakeReceiver() {
 
-        AlarmManager alarmManager =
-                (AlarmManager) getSystemService(ALARM_SERVICE);
+        wakeReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
 
-        if (alarmManager == null) return;
+                if (!ACTION_WAKE_AND_CHECK.equals(intent.getAction())) {
+                    return;
+                }
 
-        Intent intent = new Intent(
-                this,
-                ScreenWakeTestReceiver.class
-        );
+                if (!isMonitoringEnabled() || !serviceReady) {
+                    return;
+                }
 
-        PendingIntent pendingIntent =
-                PendingIntent.getBroadcast(
-                        this,
-                        1001,
-                        intent,
-                        PendingIntent.FLAG_UPDATE_CURRENT
-                                | PendingIntent.FLAG_IMMUTABLE
+                // لا نقطع عملية تشغيل الشبكتين إذا كانت جارية.
+                if (waitingForConnection) {
+                    return;
+                }
+
+                handler.removeCallbacks(monitoringRunnable);
+                handler.post(monitoringRunnable);
+            }
+        };
+
+        IntentFilter filter = new IntentFilter(ACTION_WAKE_AND_CHECK);
+
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(
+                        wakeReceiver,
+                        filter,
+                        Context.RECEIVER_NOT_EXPORTED
                 );
+            } else {
+                registerReceiver(wakeReceiver, filter);
+            }
 
-        alarmManager.setAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + SCREEN_WAKE_TEST_DELAY,
-                pendingIntent
-        );
-    }
+            wakeReceiverRegistered = true;
 
-    // إلغاء اختبار الإيقاظ إذا أوقف المستخدم المراقبة.
-    private void cancelScreenWakeTest() {
-
-        AlarmManager alarmManager =
-                (AlarmManager) getSystemService(ALARM_SERVICE);
-
-        Intent intent = new Intent(
-                this,
-                ScreenWakeTestReceiver.class
-        );
-
-        PendingIntent pendingIntent =
-                PendingIntent.getBroadcast(
-                        this,
-                        1001,
-                        intent,
-                        PendingIntent.FLAG_UPDATE_CURRENT
-                                | PendingIntent.FLAG_IMMUTABLE
-                );
-
-        if (alarmManager != null) {
-            alarmManager.cancel(pendingIntent);
+        } catch (Exception ignored) {
+            wakeReceiverRegistered = false;
         }
-
-        pendingIntent.cancel();
     }
 
     @Override
@@ -179,24 +175,17 @@ public class InternetAccessibilityService extends AccessibilityService
         if (KEY_MONITOR.equals(key) || KEY_INTERVAL.equals(key)) {
 
             handler.removeCallbacksAndMessages(null);
+
             releaseScreenWakeLock();
 
             waitingForConnection = false;
             panelOpenedByApp = false;
 
-            if (SCREEN_WAKE_TEST_ONLY) {
-
-                cancelScreenWakeTest();
-
-                if (isMonitoringEnabled() && serviceReady) {
-                    scheduleScreenWakeTest();
-                }
-
-                return;
-            }
-
             if (isMonitoringEnabled() && serviceReady) {
+                scheduleWakeAlarm();
                 handler.post(monitoringRunnable);
+            } else {
+                cancelWakeAlarm();
             }
         }
     }
@@ -217,14 +206,80 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
+    private void scheduleWakeAlarm() {
+
+        if (alarmManager == null || !isMonitoringEnabled()) {
+            return;
+        }
+
+        try {
+            Intent intent = new Intent(
+                    this,
+                    ScreenWakeTestReceiver.class
+            );
+
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(
+                    this,
+                    7101,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE
+            );
+
+            long delay = getIntervalMinutes() * 60L * 1000L;
+
+            long triggerAt = android.os.SystemClock.elapsedRealtime()
+                    + delay;
+
+            alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerAt,
+                    pendingIntent
+            );
+
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void cancelWakeAlarm() {
+
+        try {
+            Intent intent = new Intent(
+                    this,
+                    ScreenWakeTestReceiver.class
+            );
+
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(
+                    this,
+                    7101,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE
+            );
+
+            if (alarmManager != null) {
+                alarmManager.cancel(pendingIntent);
+            }
+
+            pendingIntent.cancel();
+
+        } catch (Exception ignored) {
+        }
+    }
+
     private void runMonitoring() {
 
         if (!serviceReady || !isMonitoringEnabled()) {
             return;
         }
 
+        if (waitingForConnection) {
+            return;
+        }
+
         inspectNetworks();
 
+        // إذا كان الإنترنت موجوداً فلا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -235,10 +290,6 @@ public class InternetAccessibilityService extends AccessibilityService
                 scheduleNextCheck();
             }
 
-            return;
-        }
-
-        if (waitingForConnection) {
             return;
         }
 
@@ -287,6 +338,7 @@ public class InternetAccessibilityService extends AccessibilityService
     private void wakeScreenAndOpenPanel() {
 
         if (screenWakeLock == null) {
+            waitingForConnection = false;
             scheduleNextCheck();
             return;
         }
@@ -535,8 +587,7 @@ public class InternetAccessibilityService extends AccessibilityService
             }
         }
 
-        AccessibilityNodeInfo root =
-                getRootInActiveWindow();
+        AccessibilityNodeInfo root = getRootInActiveWindow();
 
         if (root == null) return;
 
@@ -689,11 +740,9 @@ public class InternetAccessibilityService extends AccessibilityService
         handler.removeCallbacks(monitoringRunnable);
 
         if (serviceReady && isMonitoringEnabled()) {
-
-            handler.postDelayed(
-                    monitoringRunnable,
-                    getIntervalMinutes() * 60L * 1000L
-            );
+            scheduleWakeAlarm();
+        } else {
+            cancelWakeAlarm();
         }
     }
 
@@ -704,8 +753,16 @@ public class InternetAccessibilityService extends AccessibilityService
 
         handler.removeCallbacksAndMessages(null);
 
-        cancelScreenWakeTest();
         releaseScreenWakeLock();
+
+        cancelWakeAlarm();
+
+        if (wakeReceiverRegistered && wakeReceiver != null) {
+            try {
+                unregisterReceiver(wakeReceiver);
+            } catch (Exception ignored) {
+            }
+        }
 
         if (preferences != null) {
             preferences.unregisterOnSharedPreferenceChangeListener(this);
