@@ -1,7 +1,9 @@
-
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -10,6 +12,7 @@ import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityEvent;
 
@@ -30,18 +33,21 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long PANEL_WAIT = 900;
     private static final long CLICK_WAIT = 700;
 
-    // فحص اتصال Wi-Fi كل ثانية، بحد أقصى 5 ثوانٍ.
     private static final long CONNECTION_POLL_WAIT = 1000;
     private static final int MAX_CONNECTION_ATTEMPTS = 5;
 
-    // التحقق من تشغيل Wi-Fi قبل متابعة فحص الإنترنت.
     private static final int MAX_WIFI_ENABLE_ATTEMPTS = 3;
 
-    // التحقق من تفعيل بيانات الهاتف وإعادة المحاولة عند الحاجة.
     private static final int MAX_MOBILE_ENABLE_ATTEMPTS = 3;
     private static final long MOBILE_VERIFY_WAIT = 700;
 
     private static final long CLOSE_WAIT = 700;
+
+    // اختبار إيقاظ الشاشة بعد دقيقة.
+    private static final long SCREEN_WAKE_TEST_DELAY = 60000;
+
+    // وضع الاختبار: لا تشغّل الشبكات ولا تفتح لوحة الاتصال.
+    private static final boolean SCREEN_WAKE_TEST_ONLY = true;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -88,9 +94,72 @@ public class InternetAccessibilityService extends AccessibilityService
 
         serviceReady = true;
 
+        if (SCREEN_WAKE_TEST_ONLY) {
+            if (isMonitoringEnabled()) {
+                scheduleScreenWakeTest();
+            }
+            return;
+        }
+
         if (isMonitoringEnabled()) {
             handler.post(monitoringRunnable);
         }
+    }
+
+    // جدولة اختبار إضاءة الشاشة بعد دقيقة.
+    private void scheduleScreenWakeTest() {
+
+        AlarmManager alarmManager =
+                (AlarmManager) getSystemService(ALARM_SERVICE);
+
+        if (alarmManager == null) return;
+
+        Intent intent = new Intent(
+                this,
+                ScreenWakeTestReceiver.class
+        );
+
+        PendingIntent pendingIntent =
+                PendingIntent.getBroadcast(
+                        this,
+                        1001,
+                        intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                                | PendingIntent.FLAG_IMMUTABLE
+                );
+
+        alarmManager.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + SCREEN_WAKE_TEST_DELAY,
+                pendingIntent
+        );
+    }
+
+    // إلغاء اختبار الإيقاظ إذا أوقف المستخدم المراقبة.
+    private void cancelScreenWakeTest() {
+
+        AlarmManager alarmManager =
+                (AlarmManager) getSystemService(ALARM_SERVICE);
+
+        Intent intent = new Intent(
+                this,
+                ScreenWakeTestReceiver.class
+        );
+
+        PendingIntent pendingIntent =
+                PendingIntent.getBroadcast(
+                        this,
+                        1001,
+                        intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                                | PendingIntent.FLAG_IMMUTABLE
+                );
+
+        if (alarmManager != null) {
+            alarmManager.cancel(pendingIntent);
+        }
+
+        pendingIntent.cancel();
     }
 
     @Override
@@ -114,6 +183,17 @@ public class InternetAccessibilityService extends AccessibilityService
 
             waitingForConnection = false;
             panelOpenedByApp = false;
+
+            if (SCREEN_WAKE_TEST_ONLY) {
+
+                cancelScreenWakeTest();
+
+                if (isMonitoringEnabled() && serviceReady) {
+                    scheduleScreenWakeTest();
+                }
+
+                return;
+            }
 
             if (isMonitoringEnabled() && serviceReady) {
                 handler.post(monitoringRunnable);
@@ -145,7 +225,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // إذا كان الإنترنت موجوداً فلا نفتح لوحة الاتصال.
         if (wifiHasInternet || mobileHasInternet) {
 
             waitingForConnection = false;
@@ -256,7 +335,6 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
-    // محاولة تشغيل Wi-Fi والتحقق من حالته الحقيقية.
     private void applyNetworkSettings() {
 
         if (!isMonitoringEnabled()) {
@@ -264,7 +342,6 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // لا نعتمد على isChecked الخاص بمفتاح Wi-Fi.
         setSwitchState(SwitchType.WIFI, true);
 
         handler.postDelayed(
@@ -273,7 +350,6 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
-    // التحقق من تشغيل Wi-Fi بواسطة WifiManager.
     private void verifyWifiEnabled(int attempt) {
 
         if (!isMonitoringEnabled()) {
@@ -285,7 +361,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (enabled) {
 
-            // أصبح Wi-Fi مفعلاً، نبدأ فحص الإنترنت.
             handler.postDelayed(
                     () -> verifyWifiConnection(0),
                     CONNECTION_POLL_WAIT
@@ -294,7 +369,6 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // إذا لم يعمل Wi-Fi، نعيد محاولة الضغط.
         if (attempt < MAX_WIFI_ENABLE_ATTEMPTS - 1) {
 
             setSwitchState(SwitchType.WIFI, true);
@@ -307,12 +381,9 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // تعذر تشغيل Wi-Fi بعد المحاولات.
-        // ننتقل إلى بيانات الهاتف دون إطفاء Wi-Fi.
         activateMobileData();
     }
 
-    // قراءة حالة Wi-Fi الحقيقية.
     private boolean isWifiEnabled() {
 
         if (wifiManager == null) return false;
@@ -324,7 +395,6 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
-    // فحص الإنترنت عبر Wi-Fi كل ثانية، لمدة أقصاها 5 ثوانٍ.
     private void verifyWifiConnection(int attempt) {
 
         if (!isMonitoringEnabled()) {
@@ -334,15 +404,11 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
-        // حتى إذا نجح الإنترنت عبر Wi-Fi،
-        // يجب تفعيل بيانات الهاتف أيضاً قبل إغلاق اللوحة.
         if (wifiHasInternet) {
             activateMobileData();
             return;
         }
 
-        // إذا لم ينجح الاتصال بعد 5 فحوصات،
-        // ننتقل إلى تفعيل بيانات الهاتف.
         if (attempt >= MAX_CONNECTION_ATTEMPTS - 1) {
             activateMobileData();
             return;
@@ -354,7 +420,6 @@ public class InternetAccessibilityService extends AccessibilityService
         );
     }
 
-    // بدء تفعيل بيانات الهاتف والتحقق من نجاح العملية.
     private void activateMobileData() {
 
         if (!isMonitoringEnabled()) {
@@ -365,7 +430,6 @@ public class InternetAccessibilityService extends AccessibilityService
         verifyMobileData(0);
     }
 
-    // التحقق من حالة بيانات الهاتف وإعادة المحاولة عند الحاجة.
     private void verifyMobileData(int attempt) {
 
         if (!isMonitoringEnabled()) {
@@ -373,7 +437,6 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // نطلب نافذة محدثة في كل محاولة.
         AccessibilityNodeInfo root = getRootInActiveWindow();
 
         if (root == null) {
@@ -393,8 +456,6 @@ public class InternetAccessibilityService extends AccessibilityService
         AccessibilityNodeInfo target =
                 findNetworkSwitch(root, SwitchType.MOBILE);
 
-        // إذا لم نعثر على مفتاح بيانات الهاتف،
-        // نعيد البحث بعد تحديث النافذة.
         if (target == null || !target.isCheckable()) {
 
             if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {
@@ -409,17 +470,13 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
-        // إذا كانت بيانات الهاتف مفعّلة بالفعل،
-        // لا نضغط عليها ونغلق اللوحة.
         if (target.isChecked()) {
             closeQuickSettings();
             return;
         }
 
-        // بيانات الهاتف مغلقة، نحاول تشغيلها.
         clickNodeOrParent(target);
 
-        // ننتظر تحديث المفتاح ثم نتحقق من حالته مجدداً.
         if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {
 
             handler.postDelayed(
@@ -429,15 +486,13 @@ public class InternetAccessibilityService extends AccessibilityService
 
         } else {
 
-            // بعد آخر محاولة نمنح النظام مهلة لتحديث الحالة.
             handler.postDelayed(
-                    () -> verifyMobileDataFinalCheck(),
+                    this::verifyMobileDataFinalCheck,
                     MOBILE_VERIFY_WAIT
             );
         }
     }
 
-    // فحص أخير قبل إغلاق لوحة الاتصال.
     private void verifyMobileDataFinalCheck() {
 
         if (!isMonitoringEnabled()) {
@@ -461,7 +516,6 @@ public class InternetAccessibilityService extends AccessibilityService
             }
         }
 
-        // لا نترك لوحة الاتصال مفتوحة إلى أجل غير محدد.
         closeQuickSettings();
     }
 
@@ -474,8 +528,6 @@ public class InternetAccessibilityService extends AccessibilityService
             SwitchType type,
             boolean desiredState) {
 
-        // بالنسبة إلى Wi-Fi نقرأ الحالة الحقيقية
-        // ولا نعتمد على Accessibility isChecked().
         if (type == SwitchType.WIFI) {
 
             if (isWifiEnabled() == desiredState) {
@@ -493,7 +545,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (target == null || !target.isCheckable()) return;
 
-        // بيانات الهاتف تبقى على طريقة القراءة الأصلية.
         if (type == SwitchType.MOBILE) {
 
             if (target.isChecked() != desiredState) {
@@ -502,7 +553,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         } else {
 
-            // Wi-Fi: لا نستخدم target.isChecked().
             clickNodeOrParent(target);
         }
     }
@@ -654,6 +704,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
         handler.removeCallbacksAndMessages(null);
 
+        cancelScreenWakeTest();
         releaseScreenWakeLock();
 
         if (preferences != null) {
