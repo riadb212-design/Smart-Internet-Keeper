@@ -12,6 +12,9 @@
         android:label="Smart Internet Keeper"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:supportsRtl="true">
+        <receiver
+    android:name=".ScreenWakeTestReceiver"
+    android:exported="false" />
 
         <activity
             android:name=".MainActivity"
