@@ -46,33 +46,26 @@ public class ScreenWakeTestReceiver extends BroadcastReceiver {
                         Context.POWER_SERVICE
                 );
 
-        if (powerManager == null) {
-            scheduleNextAlarm(context, preferences);
-            return;
-        }
+        PowerManager.WakeLock cpuWakeLock = null;
 
         try {
 
-            // إبقاء المعالج مستيقظاً أثناء إرسال أمر الفحص.
-            PowerManager.WakeLock cpuWakeLock =
-                    powerManager.newWakeLock(
-                            PowerManager.PARTIAL_WAKE_LOCK,
-                            "SmartInternetKeeper:CPUWake"
-                    );
+            // إبقاء المعالج مستيقظاً مؤقتاً فقط.
+            // لا نقوم بإضاءة الشاشة هنا.
+            if (powerManager != null) {
 
-            cpuWakeLock.acquire(30000);
+                cpuWakeLock = powerManager.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "SmartInternetKeeper:CPUWake"
+                );
 
-            // إيقاظ الشاشة مع إبقاء الهاتف مقفلاً.
-            PowerManager.WakeLock screenWakeLock =
-                    powerManager.newWakeLock(
-                            PowerManager.SCREEN_BRIGHT_WAKE_LOCK
-                                    | PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                            "SmartInternetKeeper:ScreenWake"
-                    );
-
-            screenWakeLock.acquire(25000);
+                cpuWakeLock.acquire(30000);
+            }
 
             // إرسال أمر الفحص إلى خدمة Accessibility.
+            // الخدمة تفحص الإنترنت أولاً.
+            // إذا كان موجوداً فلن توقظ الشاشة.
+            // وإذا كان مقطوعاً ستوقظ الشاشة وتفتح اللوحة.
             Intent wakeIntent = new Intent(
                     InternetAccessibilityService.ACTION_WAKE_AND_CHECK
             );
@@ -82,9 +75,15 @@ public class ScreenWakeTestReceiver extends BroadcastReceiver {
             context.sendBroadcast(wakeIntent);
 
         } catch (Exception ignored) {
+
+        } finally {
+
+            // لا نحرر القفل فوراً حتى لا يتوقف المعالج
+            // قبل أن تبدأ الخدمة تنفيذ الفحص.
+            // ينتهي القفل تلقائياً بعد 30 ثانية.
         }
 
-        // جدولة الاستيقاظ التالي.
+        // جدولة الفحص التالي.
         scheduleNextAlarm(context, preferences);
     }
 
