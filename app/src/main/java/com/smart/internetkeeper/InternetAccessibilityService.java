@@ -4,7 +4,6 @@ package com.smart.internetkeeper;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.BroadcastReceiver;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -374,6 +373,7 @@ public class InternetAccessibilityService extends AccessibilityService
         boolean mobileIsOn =
                 mobileSwitch != null && mobileSwitch.isChecked();
 
+        // تشغيل Wi-Fi أولاً إذا كان متوقفاً.
         if (wifiSwitch != null && !wifiIsOn) {
 
             boolean clicked = clickSwitch(wifiSwitch);
@@ -384,12 +384,14 @@ public class InternetAccessibilityService extends AccessibilityService
                         3000
                 );
             } else {
-                finishMonitoringCycle();
+                retryOrFinish(retry);
             }
 
             return;
         }
 
+        // إذا كان Wi-Fi يعمل أو لم يتم العثور عليه،
+        // يتم التحقق من بيانات الهاتف وتشغيلها عند توقفها.
         if (mobileSwitch != null && !mobileIsOn) {
 
             boolean clicked = clickSwitch(mobileSwitch);
@@ -400,7 +402,7 @@ public class InternetAccessibilityService extends AccessibilityService
                         2500
                 );
             } else {
-                finishMonitoringCycle();
+                retryOrFinish(retry);
             }
 
             return;
@@ -517,29 +519,50 @@ public class InternetAccessibilityService extends AccessibilityService
         MOBILE
     }
 
+    /*
+     * البحث عن مفتاح الشبكة:
+     * لا نعتمد حصراً على أن نص الشبكة موجود داخل Switch نفسه.
+     * نسمح أيضاً بأن يكون النص في العنصر الأب أو أحد العناصر
+     * المحيطة بالمفتاح.
+     */
     private AccessibilityNodeInfo findNetworkSwitch(
             AccessibilityNodeInfo node,
             NetworkType type) {
 
-        if (node == null) return null;
+        return findNetworkSwitchRecursive(node, type, "", 0);
+    }
+
+    private AccessibilityNodeInfo findNetworkSwitchRecursive(
+            AccessibilityNodeInfo node,
+            NetworkType type,
+            String inheritedText,
+            int depth) {
+
+        if (node == null || depth > 20) return null;
+
+        String ownText = getNodeText(node);
+
+        String combinedText = (inheritedText + " " + ownText)
+                .toLowerCase(Locale.ROOT);
+
+        boolean networkMatched =
+                matchesNetworkType(combinedText, type);
 
         CharSequence className = node.getClassName();
 
         boolean isSwitch = className != null
                 && className.toString().contains("Switch");
 
-        if (isSwitch
+        if (networkMatched
+                && isSwitch
                 && node.isCheckable()
-                && node.isClickable()
                 && node.isEnabled()) {
 
-            String text = getNodeText(node);
-
-            if (matchesNetworkType(text, type)) {
-                return node;
-            }
+            return node;
         }
 
+        // بعض إصدارات Android تضع النص في العنصر الأب.
+        // لذلك نفحص العناصر الأبناء مع الاحتفاظ بالنص.
         for (int i = 0; i < node.getChildCount(); i++) {
 
             AccessibilityNodeInfo child = node.getChild(i);
@@ -547,7 +570,12 @@ public class InternetAccessibilityService extends AccessibilityService
             if (child == null) continue;
 
             AccessibilityNodeInfo result =
-                    findNetworkSwitch(child, type);
+                    findNetworkSwitchRecursive(
+                            child,
+                            type,
+                            combinedText,
+                            depth + 1
+                    );
 
             if (result != null) return result;
         }
@@ -578,10 +606,15 @@ public class InternetAccessibilityService extends AccessibilityService
             NetworkType type) {
 
         if (type == NetworkType.WIFI) {
+
             return value.contains("wi-fi")
                     || value.contains("wifi")
+                    || value.contains("wlan")
+                    || value.contains("wireless")
                     || value.contains("واي فاي")
-                    || value.contains("وايفاي");
+                    || value.contains("وايفاي")
+                    || value.contains("الواي فاي")
+                    || value.contains("شبكة لاسلكية");
         }
 
         return value.contains("بيانات الهاتف")
@@ -597,18 +630,47 @@ public class InternetAccessibilityService extends AccessibilityService
                 || value.contains("datos moviles");
     }
 
+    /*
+     * الضغط على المفتاح نفسه أولاً.
+     * إذا لم يكن قابلاً للنقر، نجرب العنصر الأب القابل للنقر.
+     */
     private boolean clickSwitch(
             AccessibilityNodeInfo networkSwitch) {
 
         if (networkSwitch == null
-                || !networkSwitch.isEnabled()
-                || !networkSwitch.isClickable()) {
+                || !networkSwitch.isEnabled()) {
             return false;
         }
 
-        return networkSwitch.performAction(
-                AccessibilityNodeInfo.ACTION_CLICK
-        );
+        if (networkSwitch.isClickable()
+                && networkSwitch.performAction(
+                AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true;
+        }
+
+        AccessibilityNodeInfo parent =
+                networkSwitch.getParent();
+
+        int attempts = 0;
+
+        while (parent != null && attempts < 5) {
+
+            if (parent.isEnabled()
+                    && parent.isClickable()
+                    && parent.performAction(
+                    AccessibilityNodeInfo.ACTION_CLICK)) {
+
+                return true;
+            }
+
+            AccessibilityNodeInfo nextParent =
+                    parent.getParent();
+
+            parent = nextParent;
+            attempts++;
+        }
+
+        return false;
     }
 
     private void closeQuickSettings() {
