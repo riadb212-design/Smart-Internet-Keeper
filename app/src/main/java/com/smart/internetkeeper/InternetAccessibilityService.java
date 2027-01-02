@@ -3,11 +3,16 @@ package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.accessibility.AccessibilityEvent;
@@ -17,6 +22,9 @@ import java.util.Locale;
 
 public class InternetAccessibilityService extends AccessibilityService
         implements SharedPreferences.OnSharedPreferenceChangeListener {
+
+    public static final String ACTION_WAKE_AND_CHECK =
+            "com.smart.internetkeeper.ACTION_WAKE_AND_CHECK";
 
     private static final String PREFS_NAME = "InternetKeeperSettings";
 
@@ -33,6 +41,9 @@ public class InternetAccessibilityService extends AccessibilityService
     private SharedPreferences preferences;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+
+    private BroadcastReceiver wakeCheckReceiver;
+    private boolean wakeReceiverRegistered = false;
 
     private int failedAttempts = 0;
 
@@ -71,6 +82,7 @@ public class InternetAccessibilityService extends AccessibilityService
             setServiceInfo(info);
         }
 
+        registerWakeCheckReceiver();
         registerNetworkCallback();
 
         if (isMonitoringEnabled()) {
@@ -78,7 +90,50 @@ public class InternetAccessibilityService extends AccessibilityService
         }
     }
 
+    private void registerWakeCheckReceiver() {
+
+        wakeCheckReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+
+                if (intent == null
+                        || !ACTION_WAKE_AND_CHECK.equals(intent.getAction())) {
+                    return;
+                }
+
+                handler.post(() -> {
+
+                    if (!isMonitoringEnabled()) return;
+                    if (paused || checkInProgress) return;
+
+                    handler.removeCallbacks(monitoringRunnable);
+                    runMonitoring();
+                });
+            }
+        };
+
+        IntentFilter filter = new IntentFilter(ACTION_WAKE_AND_CHECK);
+
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(
+                        wakeCheckReceiver,
+                        filter,
+                        Context.RECEIVER_NOT_EXPORTED
+                );
+            } else {
+                registerReceiver(wakeCheckReceiver, filter);
+            }
+
+            wakeReceiverRegistered = true;
+
+        } catch (Exception ignored) {
+            wakeReceiverRegistered = false;
+        }
+    }
+
     private void registerNetworkCallback() {
+
         if (connectivityManager == null) return;
 
         networkCallback = new ConnectivityManager.NetworkCallback() {
@@ -95,6 +150,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
             @Override
             public void onAvailable(Network network) {
+
                 handler.post(() -> {
                     if (hasValidatedInternet()) {
                         onInternetRestored();
@@ -121,8 +177,8 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     private void onInternetRestored() {
-        if (!isMonitoringEnabled()) return;
 
+        if (!isMonitoringEnabled()) return;
         if (!hasValidatedInternet()) return;
 
         failedAttempts = 0;
@@ -181,8 +237,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         } else if (KEY_PAUSE.equals(key)) {
 
-            // إذا تغيرت مدة التوقف أثناء التوقف،
-            // نعيد حسابها من وقت التغيير.
             if (paused && isMonitoringEnabled()) {
                 handler.removeCallbacks(pauseFinishedRunnable);
                 startBatteryPause();
@@ -196,6 +250,7 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     private int getIntervalMinutes() {
+
         int value = preferences.getInt(
                 KEY_INTERVAL, DEFAULT_INTERVAL
         );
@@ -204,6 +259,7 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     private int getPauseMinutes() {
+
         int value = preferences.getInt(
                 KEY_PAUSE, DEFAULT_PAUSE
         );
@@ -218,7 +274,6 @@ public class InternetAccessibilityService extends AccessibilityService
     private void runMonitoring() {
 
         if (!isMonitoringEnabled()) return;
-
         if (paused || checkInProgress) return;
 
         if (hasValidatedInternet()) {
@@ -228,7 +283,6 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         checkInProgress = true;
-
         openQuickSettings();
     }
 
@@ -576,6 +630,13 @@ public class InternetAccessibilityService extends AccessibilityService
 
         if (preferences != null) {
             preferences.unregisterOnSharedPreferenceChangeListener(this);
+        }
+
+        if (wakeReceiverRegistered && wakeCheckReceiver != null) {
+            try {
+                unregisterReceiver(wakeCheckReceiver);
+            } catch (Exception ignored) {
+            }
         }
 
         if (connectivityManager != null && networkCallback != null) {
