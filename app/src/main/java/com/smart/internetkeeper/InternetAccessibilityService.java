@@ -40,9 +40,10 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final long WAKE_WAIT = 1200;
     private static final long SCREEN_READY_RETRY = 300;
     private static final int MAX_SCREEN_READY_ATTEMPTS = 10;
+    private static final long SCREEN_STABLE_WAIT = 500;
 
     private static final long PANEL_READY_RETRY = 400;
-    private static final int MAX_PANEL_READY_ATTEMPTS = 15;
+    private static final int MAX_PANEL_READY_ATTEMPTS = 30;
 
     private static final long CLICK_WAIT = 700;
 
@@ -368,8 +369,8 @@ public class InternetAccessibilityService extends AccessibilityService
     }
 
     /*
-     * إيقاظ الشاشة أولاً، ثم التأكد من أنها أصبحت تفاعلية.
-     * بعد ذلك نفتح Quick Settings ونستعمل تسلسل الشبكات القديم نفسه.
+     * إيقاظ الشاشة أولاً، ثم انتظار استقرارها،
+     * وبعد ذلك فتح Quick Settings.
      */
     private void wakeScreenAndOpenPanel() {
 
@@ -380,9 +381,10 @@ public class InternetAccessibilityService extends AccessibilityService
         }
 
         try {
-            screenWakeLock.acquire(40000);
+            screenWakeLock.acquire(60000);
 
             waitingForConnection = true;
+            panelOpenedByApp = false;
             networkSettingsStarted = false;
             panelReadyAttempts = 0;
 
@@ -428,6 +430,35 @@ public class InternetAccessibilityService extends AccessibilityService
             return;
         }
 
+        // لا نفتح لوحة الإعدادات فور استيقاظ الشاشة.
+        // ننتظر قليلاً حتى تستقر واجهة النظام.
+        handler.postDelayed(
+                this::openQuickSettingsAfterScreenReady,
+                SCREEN_STABLE_WAIT
+        );
+    }
+
+    private void openQuickSettingsAfterScreenReady() {
+
+        if (!isMonitoringEnabled() || !waitingForConnection) {
+            waitingForConnection = false;
+            releaseScreenWakeLock();
+            scheduleNextCheck();
+            return;
+        }
+
+        boolean screenReady = powerManager == null
+                || Build.VERSION.SDK_INT < 20
+                || powerManager.isInteractive();
+
+        if (!screenReady) {
+            handler.postDelayed(
+                    () -> waitForScreenReady(0),
+                    SCREEN_READY_RETRY
+            );
+            return;
+        }
+
         boolean opened = performGlobalAction(
                 GLOBAL_ACTION_QUICK_SETTINGS
         );
@@ -435,6 +466,7 @@ public class InternetAccessibilityService extends AccessibilityService
         if (opened) {
 
             panelOpenedByApp = true;
+            panelReadyAttempts = 0;
 
             handler.removeCallbacks(panelWaitRunnable);
             handler.postDelayed(
@@ -445,6 +477,7 @@ public class InternetAccessibilityService extends AccessibilityService
         } else {
 
             waitingForConnection = false;
+            panelOpenedByApp = false;
             releaseScreenWakeLock();
             scheduleNextCheck();
         }
@@ -465,16 +498,24 @@ public class InternetAccessibilityService extends AccessibilityService
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
 
-        if (root == null
-                && panelReadyAttempts < MAX_PANEL_READY_ATTEMPTS) {
+        // لا نبدأ أوامر الشبكات قبل ظهور نافذة Quick Settings فعلياً.
+        if (root == null) {
 
-            panelReadyAttempts++;
+            if (panelReadyAttempts < MAX_PANEL_READY_ATTEMPTS) {
 
-            handler.postDelayed(
-                    panelWaitRunnable,
-                    PANEL_READY_RETRY
-            );
+                panelReadyAttempts++;
 
+                handler.postDelayed(
+                        panelWaitRunnable,
+                        PANEL_READY_RETRY
+                );
+
+                return;
+            }
+
+            // إذا لم تظهر النافذة، ننهي المحاولة بأمان.
+            // لن نرسل أوامر ضغط عندما تكون الواجهة غير جاهزة.
+            closeQuickSettings();
             return;
         }
 
