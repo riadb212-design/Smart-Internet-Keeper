@@ -1,858 +1,592 @@
+
 package com.smart.internetkeeper;
 
 import android.accessibilityservice.AccessibilityService;
-import android.content.BroadcastReceiver;
-import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.content.ComponentName;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.wifi.WifiManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
-import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityEvent;
-
-import android.app.AlarmManager;
-import android.app.PendingIntent;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.util.Locale;
 
 public class InternetAccessibilityService extends AccessibilityService
-implements SharedPreferences.OnSharedPreferenceChangeListener {
+        implements SharedPreferences.OnSharedPreferenceChangeListener {
+
+    private static final String PREFS_NAME = "InternetKeeperSettings";
+
+    private static final String KEY_MONITOR = "monitor_enabled";
+    private static final String KEY_INTERVAL = "interval_minutes";
+    private static final String KEY_PAUSE = "pause_minutes";
 
-private static final String PREFS_NAME = "InternetKeeperSettings";  
-private static final String KEY_MONITOR = "monitor_enabled";  
-private static final String KEY_INTERVAL = "interval_minutes";  
+    private static final int DEFAULT_INTERVAL = 1;
+    private static final int DEFAULT_PAUSE = 30;
+    private static final int MAX_FAILED_ATTEMPTS = 10;
 
-public static final String ACTION_WAKE_AND_CHECK =  
-        "com.smart.internetkeeper.WAKE_AND_CHECK";  
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
-private static final int DEFAULT_INTERVAL = 1;  
-private static final int MIN_INTERVAL = 1;  
-private static final int MAX_INTERVAL = 15;  
+    private SharedPreferences preferences;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
-private static final long WAKE_WAIT = 1200;  
+    private int failedAttempts = 0;
 
-private static final long PANEL_READY_RETRY = 400;  
-private static final int MAX_PANEL_READY_ATTEMPTS = 15;  
+    private boolean checkInProgress = false;
+    private boolean panelOpenedByUs = false;
+    private boolean paused = false;
 
-private static final long CLICK_WAIT = 700;  
+    private final Runnable monitoringRunnable = this::runMonitoring;
 
-private static final long CONNECTION_POLL_WAIT = 1000;  
-private static final int MAX_CONNECTION_ATTEMPTS = 5;  
+    private final Runnable pauseFinishedRunnable = () -> {
+        paused = false;
+        failedAttempts = 0;
 
-private static final int MAX_WIFI_ENABLE_ATTEMPTS = 3;  
+        if (isMonitoringEnabled()) {
+            handler.post(monitoringRunnable);
+        }
+    };
 
-private static final int MAX_MOBILE_ENABLE_ATTEMPTS = 3;  
-private static final long MOBILE_VERIFY_WAIT = 700;  
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
 
-private static final long CLOSE_WAIT = 700;  
+        preferences = getSharedPreferences(
+                PREFS_NAME, MODE_PRIVATE
+        );
 
-private final Handler handler = new Handler(Looper.getMainLooper());  
+        preferences.registerOnSharedPreferenceChangeListener(this);
 
-private SharedPreferences preferences;  
-private ConnectivityManager connectivityManager;  
-private WifiManager wifiManager;  
-private PowerManager powerManager;  
-private AlarmManager alarmManager;  
+        connectivityManager = (ConnectivityManager)
+                getSystemService(CONNECTIVITY_SERVICE);
 
-private PowerManager.WakeLock screenWakeLock;  
+        AccessibilityServiceInfo info = getServiceInfo();
 
-private boolean serviceReady = false;  
-private boolean wifiHasInternet = false;  
-private boolean mobileHasInternet = false;  
+        if (info != null) {
+            info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+            setServiceInfo(info);
+        }
 
-private boolean panelOpenedByApp = false;  
-private boolean waitingForConnection = false;  
-private boolean wakeReceiverRegistered = false;  
+        registerNetworkCallback();
 
-private boolean networkSettingsStarted = false;  
+        if (isMonitoringEnabled()) {
+            handler.post(monitoringRunnable);
+        }
+    }
 
-private int panelReadyAttempts = 0;  
+    private void registerNetworkCallback() {
+        if (connectivityManager == null) return;
 
-private BroadcastReceiver wakeReceiver;  
+        networkCallback = new ConnectivityManager.NetworkCallback() {
 
-private final Runnable monitoringRunnable = this::runMonitoring;  
+            @Override
+            public void onCapabilitiesChanged(
+                    Network network,
+                    NetworkCapabilities capabilities) {
 
-private final Runnable panelWaitRunnable =  
-        this::waitForPanelReady;  
+                if (isValidated(capabilities)) {
+                    handler.post(() -> onInternetRestored());
+                }
+            }
 
-@Override  
-protected void onServiceConnected() {  
-    super.onServiceConnected();  
+            @Override
+            public void onAvailable(Network network) {
+                handler.post(() -> {
+                    if (hasValidatedInternet()) {
+                        onInternetRestored();
+                    }
+                });
+            }
+        };
 
-    preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);  
-    preferences.registerOnSharedPreferenceChangeListener(this);  
+        try {
+            connectivityManager.registerDefaultNetworkCallback(
+                    networkCallback
+            );
+        } catch (Exception ignored) {
+            networkCallback = null;
+        }
+    }
 
-    connectivityManager = (ConnectivityManager)  
-            getSystemService(CONNECTIVITY_SERVICE);  
+    private boolean isValidated(NetworkCapabilities capabilities) {
+        return capabilities != null
+                && capabilities.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && capabilities.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
 
-    wifiManager = (WifiManager)  
-            getApplicationContext().getSystemService(WIFI_SERVICE);  
+    private void onInternetRestored() {
+        if (!isMonitoringEnabled()) return;
 
-    powerManager = (PowerManager)  
-            getSystemService(POWER_SERVICE);  
+        if (!hasValidatedInternet()) return;
 
-    alarmManager = (AlarmManager)  
-            getSystemService(ALARM_SERVICE);  
+        failedAttempts = 0;
+        paused = false;
 
-    if (powerManager != null) {  
-        screenWakeLock = powerManager.newWakeLock(  
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK  
-                        | PowerManager.ACQUIRE_CAUSES_WAKEUP,  
-                "SmartInternetKeeper:ScreenWake"  
-        );  
+        handler.removeCallbacks(pauseFinishedRunnable);
 
-        screenWakeLock.setReferenceCounted(false);  
-    }  
+        if (panelOpenedByUs) {
+            closeQuickSettings();
+        }
 
-    registerWakeReceiver();  
+        checkInProgress = false;
 
-    serviceReady = true;  
+        handler.removeCallbacks(monitoringRunnable);
+        handler.postDelayed(monitoringRunnable, 1000);
+    }
 
-    if (isMonitoringEnabled()) {  
-        scheduleWakeAlarm();  
-        handler.post(monitoringRunnable);  
-    } else {  
-        cancelWakeAlarm();  
-    }  
-}  
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        // لا حاجة إلى تسجيل أحداث الواجهة.
+    }
 
-private void registerWakeReceiver() {  
-
-    wakeReceiver = new BroadcastReceiver() {  
-        @Override  
-        public void onReceive(Context context, Intent intent) {  
-
-            if (!ACTION_WAKE_AND_CHECK.equals(intent.getAction())) {  
-                return;  
-            }  
-
-            if (!isMonitoringEnabled() || !serviceReady) {  
-                return;  
-            }  
-
-            if (waitingForConnection) {  
-                return;  
-            }  
-
-            handler.removeCallbacks(monitoringRunnable);  
-            handler.post(monitoringRunnable);  
-        }  
-    };  
-
-    IntentFilter filter = new IntentFilter(ACTION_WAKE_AND_CHECK);  
-
-    try {  
-        if (Build.VERSION.SDK_INT >= 33) {  
-            registerReceiver(  
-                    wakeReceiver,  
-                    filter,  
-                    Context.RECEIVER_NOT_EXPORTED  
-            );  
-        } else {  
-            registerReceiver(wakeReceiver, filter);  
-        }  
-
-        wakeReceiverRegistered = true;  
-
-    } catch (Exception ignored) {  
-        wakeReceiverRegistered = false;  
-    }  
-}  
-
-@Override  
-public void onAccessibilityEvent(AccessibilityEvent event) {  
-
-    if (!panelOpenedByApp  
-            || !waitingForConnection  
-            || networkSettingsStarted) {  
-        return;  
-    }  
-
-    if (event == null) {  
-        return;  
-    }  
-
-    int eventType = event.getEventType();  
-
-    if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED  
-            || eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED  
-            || eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {  
-
-        handler.removeCallbacks(panelWaitRunnable);  
-        handler.postDelayed(panelWaitRunnable, 100);  
-    }  
-}  
-
-@Override  
-public void onInterrupt() {  
-    handler.removeCallbacks(monitoringRunnable);  
-    handler.removeCallbacks(panelWaitRunnable);  
-}  
-
-@Override  
-public void onSharedPreferenceChanged(  
-        SharedPreferences sharedPreferences, String key) {  
-
-    if (KEY_MONITOR.equals(key) || KEY_INTERVAL.equals(key)) {  
-
-        handler.removeCallbacksAndMessages(null);  
-
-        releaseScreenWakeLock();  
-
-        waitingForConnection = false;  
-        panelOpenedByApp = false;  
-        networkSettingsStarted = false;  
-        panelReadyAttempts = 0;  
-
-        if (isMonitoringEnabled() && serviceReady) {  
-            scheduleWakeAlarm();  
-            handler.post(monitoringRunnable);  
-        } else {  
-            cancelWakeAlarm();  
-        }  
-    }  
-}  
-
-private boolean isMonitoringEnabled() {  
-    return preferences != null  
-            && preferences.getBoolean(KEY_MONITOR, false);  
-}  
-
-private int getIntervalMinutes() {  
-
-    int value = preferences.getInt(  
-            KEY_INTERVAL, DEFAULT_INTERVAL);  
-
-    return Math.max(  
-            MIN_INTERVAL,  
-            Math.min(MAX_INTERVAL, value)  
-    );  
-}  
+    @Override
+    public void onInterrupt() {
+        // لا توجد عملية إضافية عند المقاطعة.
+    }
 
-private void scheduleWakeAlarm() {  
+    @Override
+    public void onSharedPreferenceChanged(
+            SharedPreferences sharedPreferences,
+            String key) {
 
-    if (alarmManager == null || !isMonitoringEnabled()) {  
-        return;  
-    }  
+        if (KEY_MONITOR.equals(key)) {
 
-    try {  
-        Intent intent = new Intent(  
-                this,  
-                ScreenWakeTestReceiver.class  
-        );  
+            handler.removeCallbacks(monitoringRunnable);
+            handler.removeCallbacks(pauseFinishedRunnable);
 
-        PendingIntent pendingIntent = PendingIntent.getBroadcast(  
-                this,  
-                7101,  
-                intent,  
-                PendingIntent.FLAG_UPDATE_CURRENT  
-                        | PendingIntent.FLAG_IMMUTABLE  
-        );  
+            checkInProgress = false;
+            failedAttempts = 0;
+            paused = false;
 
-        long delay = getIntervalMinutes() * 60L * 1000L;  
+            if (isMonitoringEnabled()) {
+                handler.post(monitoringRunnable);
+            } else {
+                closeQuickSettings();
+            }
 
-        long triggerAt = android.os.SystemClock.elapsedRealtime()  
-                + delay;  
+        } else if (KEY_INTERVAL.equals(key)) {
 
-        alarmManager.setAndAllowWhileIdle(  
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,  
-                triggerAt,  
-                pendingIntent  
-        );  
+            if (isMonitoringEnabled() && !paused
+                    && !checkInProgress) {
 
-    } catch (Exception ignored) {  
-    }  
-}  
+                handler.removeCallbacks(monitoringRunnable);
+                handler.post(monitoringRunnable);
+            }
 
-private void cancelWakeAlarm() {  
+        } else if (KEY_PAUSE.equals(key)) {
 
-    try {  
-        Intent intent = new Intent(  
-                this,  
-                ScreenWakeTestReceiver.class  
-        );  
+            // إذا تغيرت مدة التوقف أثناء التوقف،
+            // نعيد حسابها من وقت التغيير.
+            if (paused && isMonitoringEnabled()) {
+                handler.removeCallbacks(pauseFinishedRunnable);
+                startBatteryPause();
+            }
+        }
+    }
 
-        PendingIntent pendingIntent = PendingIntent.getBroadcast(  
-                this,  
-                7101,  
-                intent,  
-                PendingIntent.FLAG_UPDATE_CURRENT  
-                        | PendingIntent.FLAG_IMMUTABLE  
-        );  
+    private boolean isMonitoringEnabled() {
+        return preferences != null
+                && preferences.getBoolean(KEY_MONITOR, false);
+    }
 
-        if (alarmManager != null) {  
-            alarmManager.cancel(pendingIntent);  
-        }  
+    private int getIntervalMinutes() {
+        int value = preferences.getInt(
+                KEY_INTERVAL, DEFAULT_INTERVAL
+        );
 
-        pendingIntent.cancel();  
+        return Math.max(1, Math.min(15, value));
+    }
 
-    } catch (Exception ignored) {  
-    }  
-}  
+    private int getPauseMinutes() {
+        int value = preferences.getInt(
+                KEY_PAUSE, DEFAULT_PAUSE
+        );
 
-private void runMonitoring() {  
+        if (value == 45 || value == 60) {
+            return value;
+        }
 
-    if (!serviceReady || !isMonitoringEnabled()) {  
-        return;  
-    }  
+        return 30;
+    }
 
-    if (waitingForConnection) {  
-        return;  
-    }  
+    private void runMonitoring() {
 
-    inspectNetworks();  
+        if (!isMonitoringEnabled()) return;
 
-    if (wifiHasInternet || mobileHasInternet) {  
+        if (paused || checkInProgress) return;
 
-        waitingForConnection = false;  
+        if (hasValidatedInternet()) {
+            failedAttempts = 0;
+            scheduleNextCheck();
+            return;
+        }
 
-        if (panelOpenedByApp) {  
-            closeQuickSettings();  
-        } else {  
-            scheduleNextCheck();  
-        }  
+        checkInProgress = true;
 
-        return;  
-    }  
+        openQuickSettings();
+    }
 
-    wakeScreenAndOpenPanel();  
-}  
+    private void scheduleNextCheck() {
 
-private void inspectNetworks() {  
+        if (!isMonitoringEnabled() || paused) return;
 
-    wifiHasInternet = false;  
-    mobileHasInternet = false;  
+        handler.removeCallbacks(monitoringRunnable);
 
-    if (connectivityManager == null) return;  
+        long delay = getIntervalMinutes() * 60L * 1000L;
 
-    try {  
-        for (Network network :  
-                connectivityManager.getAllNetworks()) {  
+        handler.postDelayed(monitoringRunnable, delay);
+    }
 
-            NetworkCapabilities caps =  
-                    connectivityManager.getNetworkCapabilities(network);  
+    private boolean hasValidatedInternet() {
 
-            if (caps == null) continue;  
+        if (connectivityManager == null) return false;
 
-            boolean validated =  
-                    caps.hasCapability(  
-                            NetworkCapabilities.NET_CAPABILITY_INTERNET)  
-                    && caps.hasCapability(  
-                            NetworkCapabilities.NET_CAPABILITY_VALIDATED);  
+        try {
+            Network activeNetwork =
+                    connectivityManager.getActiveNetwork();
 
-            if (!validated) continue;  
+            if (activeNetwork == null) return false;
 
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {  
-                wifiHasInternet = true;  
-            }  
+            NetworkCapabilities capabilities =
+                    connectivityManager.getNetworkCapabilities(
+                            activeNetwork
+                    );
 
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {  
-                mobileHasInternet = true;  
-            }  
-        }  
+            return isValidated(capabilities);
 
-    } catch (Exception ignored) {  
-        wifiHasInternet = false;  
-        mobileHasInternet = false;  
-    }  
-}  
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
 
-private void wakeScreenAndOpenPanel() {  
+    private void openQuickSettings() {
 
-    if (screenWakeLock == null) {  
-        waitingForConnection = false;  
-        scheduleNextCheck();  
-        return;  
-    }  
+        boolean opened = performGlobalAction(
+                GLOBAL_ACTION_QUICK_SETTINGS
+        );
 
-    try {  
-        screenWakeLock.acquire(40000);  
+        if (!opened) {
+            finishFailedAttempt();
+            return;
+        }
 
-        waitingForConnection = true;  
-        networkSettingsStarted = false;  
-        panelReadyAttempts = 0;  
+        panelOpenedByUs = true;
 
-        handler.postDelayed(() -> {  
+        handler.postDelayed(
+                () -> inspectNetworkSwitches(0),
+                1200
+        );
+    }
 
-            if (!isMonitoringEnabled()) {  
-                releaseScreenWakeLock();  
-                waitingForConnection = false;  
-                scheduleNextCheck();  
-                return;  
-            }  
+    private void inspectNetworkSwitches(int retry) {
 
-            boolean opened = performGlobalAction(  
-                    GLOBAL_ACTION_QUICK_SETTINGS  
-            );  
+        if (!isMonitoringEnabled()) {
+            finishMonitoringCycle();
+            return;
+        }
 
-            if (opened) {  
+        if (hasValidatedInternet()) {
+            onInternetRestored();
+            return;
+        }
 
-                panelOpenedByApp = true;  
+        AccessibilityNodeInfo root = getRootInActiveWindow();
 
-                handler.removeCallbacks(panelWaitRunnable);  
-                handler.postDelayed(  
-                        panelWaitRunnable,  
-                        PANEL_READY_RETRY  
-                );  
+        if (root == null || !isSystemUi(root)) {
+            retryOrFinish(retry);
+            return;
+        }
 
-            } else {  
+        AccessibilityNodeInfo wifiSwitch =
+                findNetworkSwitch(root, NetworkType.WIFI);
 
-                waitingForConnection = false;  
-                releaseScreenWakeLock();  
-                scheduleNextCheck();  
-            }  
+        AccessibilityNodeInfo mobileSwitch =
+                findNetworkSwitch(root, NetworkType.MOBILE);
 
-        }, WAKE_WAIT);  
+        if (wifiSwitch == null && mobileSwitch == null) {
+            retryOrFinish(retry);
+            return;
+        }
 
-    } catch (Exception ignored) {  
+        boolean wifiIsOn =
+                wifiSwitch != null && wifiSwitch.isChecked();
 
-        waitingForConnection = false;  
-        releaseScreenWakeLock();  
-        scheduleNextCheck();  
-    }  
-}  
+        boolean mobileIsOn =
+                mobileSwitch != null && mobileSwitch.isChecked();
 
-// التعديل الجديد:  
-// لا نشترط العثور على مفتاح Wi-Fi لبدء عملية التفعيل.  
-private void waitForPanelReady() {  
+        if (wifiSwitch != null && !wifiIsOn) {
 
-    if (!isMonitoringEnabled()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+            boolean clicked = clickSwitch(wifiSwitch);
 
-    if (!panelOpenedByApp  
-            || !waitingForConnection  
-            || networkSettingsStarted) {  
-        return;  
-    }  
+            if (clicked) {
+                handler.postDelayed(
+                        this::checkMobileAfterWifi,
+                        3000
+                );
+            } else {
+                finishMonitoringCycle();
+            }
 
-    AccessibilityNodeInfo root = getRootInActiveWindow();  
+            return;
+        }
 
-    // إذا لم تظهر نافذة النظام، ننتظر قليلاً ثم نعيد المحاولة.  
-    if (root == null  
-            && panelReadyAttempts < MAX_PANEL_READY_ATTEMPTS) {  
+        if (mobileSwitch != null && !mobileIsOn) {
 
-        panelReadyAttempts++;  
+            boolean clicked = clickSwitch(mobileSwitch);
 
-        handler.postDelayed(  
-                panelWaitRunnable,  
-                PANEL_READY_RETRY  
-        );  
+            if (clicked) {
+                handler.postDelayed(
+                        this::finishMonitoringCycle,
+                        2500
+                );
+            } else {
+                finishMonitoringCycle();
+            }
 
-        return;  
-    }  
+            return;
+        }
 
-    // نبدأ بنفس تسلسل تشغيل الشبكات المستخدم  
-    // عندما تكون الشاشة مضاءة.  
-    networkSettingsStarted = true;  
+        finishMonitoringCycle();
+    }
 
-    handler.removeCallbacks(panelWaitRunnable);  
+    private void checkMobileAfterWifi() {
 
-    applyNetworkSettings();  
-}  
+        if (!isMonitoringEnabled()) {
+            finishMonitoringCycle();
+            return;
+        }
 
-private void applyNetworkSettings() {  
+        if (hasValidatedInternet()) {
+            onInternetRestored();
+            return;
+        }
 
-    if (!isMonitoringEnabled()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+        AccessibilityNodeInfo root = getRootInActiveWindow();
 
-    setSwitchState(SwitchType.WIFI, true);  
+        if (root == null || !isSystemUi(root)) {
+            finishMonitoringCycle();
+            return;
+        }
 
-    handler.postDelayed(  
-            () -> verifyWifiEnabled(0),  
-            CLICK_WAIT  
-    );  
-}  
+        AccessibilityNodeInfo mobileSwitch =
+                findNetworkSwitch(root, NetworkType.MOBILE);
 
-private void verifyWifiEnabled(int attempt) {  
+        if (mobileSwitch != null && !mobileSwitch.isChecked()) {
+            clickSwitch(mobileSwitch);
+        }
 
-    if (!isMonitoringEnabled()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+        handler.postDelayed(
+                this::finishMonitoringCycle,
+                2500
+        );
+    }
 
-    boolean enabled = isWifiEnabled();  
+    private void retryOrFinish(int retry) {
 
-    if (enabled) {  
+        if (retry < 3) {
+            handler.postDelayed(
+                    () -> inspectNetworkSwitches(retry + 1),
+                    700
+            );
+        } else {
+            finishMonitoringCycle();
+        }
+    }
 
-        handler.postDelayed(  
-                () -> verifyWifiConnection(0),  
-                CONNECTION_POLL_WAIT  
-        );  
+    private void finishMonitoringCycle() {
 
-        return;  
-    }  
+        if (panelOpenedByUs) {
+            closeQuickSettings();
+        }
 
-    if (attempt < MAX_WIFI_ENABLE_ATTEMPTS - 1) {  
+        handler.postDelayed(
+                this::finishFailedAttempt,
+                1500
+        );
+    }
 
-        setSwitchState(SwitchType.WIFI, true);  
+    private void finishFailedAttempt() {
 
-        handler.postDelayed(  
-                () -> verifyWifiEnabled(attempt + 1),  
-                CLICK_WAIT  
-        );  
+        checkInProgress = false;
 
-        return;  
-    }  
+        if (!isMonitoringEnabled()) return;
 
-    activateMobileData();  
-}  
+        if (hasValidatedInternet()) {
+            failedAttempts = 0;
+            scheduleNextCheck();
+            return;
+        }
 
-private boolean isWifiEnabled() {  
+        failedAttempts++;
 
-    if (wifiManager == null) return false;  
+        if (failedAttempts >= MAX_FAILED_ATTEMPTS) {
+            startBatteryPause();
+        } else {
+            scheduleNextCheck();
+        }
+    }
 
-    try {  
-        return wifiManager.isWifiEnabled();  
-    } catch (Exception ignored) {  
-        return false;  
-    }  
-}  
+    private void startBatteryPause() {
 
-private void verifyWifiConnection(int attempt) {  
+        if (!isMonitoringEnabled()) return;
 
-    if (!isMonitoringEnabled()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+        paused = true;
+        checkInProgress = false;
 
-    inspectNetworks();  
+        handler.removeCallbacks(monitoringRunnable);
+        handler.removeCallbacks(pauseFinishedRunnable);
 
-    if (wifiHasInternet) {  
-        activateMobileData();  
-        return;  
-    }  
+        long delay = getPauseMinutes() * 60L * 1000L;
 
-    if (attempt >= MAX_CONNECTION_ATTEMPTS - 1) {  
-        activateMobileData();  
-        return;  
-    }  
+        handler.postDelayed(
+                pauseFinishedRunnable,
+                delay
+        );
+    }
 
-    handler.postDelayed(  
-            () -> verifyWifiConnection(attempt + 1),  
-            CONNECTION_POLL_WAIT  
-    );  
-}  
+    private boolean isSystemUi(AccessibilityNodeInfo root) {
 
-private void activateMobileData() {  
+        CharSequence packageName = root.getPackageName();
 
-    if (!isMonitoringEnabled()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+        return packageName != null
+                && "com.android.systemui".contentEquals(packageName);
+    }
 
-    verifyMobileData(0);  
-}  
+    private enum NetworkType {
+        WIFI,
+        MOBILE
+    }
 
-private void verifyMobileData(int attempt) {  
+    private AccessibilityNodeInfo findNetworkSwitch(
+            AccessibilityNodeInfo node,
+            NetworkType type) {
 
-    if (!isMonitoringEnabled()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+        if (node == null) return null;
 
-    AccessibilityNodeInfo root = getRootInActiveWindow();  
+        CharSequence className = node.getClassName();
 
-    if (root == null) {  
+        boolean isSwitch = className != null
+                && className.toString().contains("Switch");
 
-        if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {  
-            handler.postDelayed(  
-                    () -> verifyMobileData(attempt + 1),  
-                    MOBILE_VERIFY_WAIT  
-            );  
-        } else {  
-            closeQuickSettings();  
-        }  
+        if (isSwitch
+                && node.isCheckable()
+                && node.isClickable()
+                && node.isEnabled()) {
 
-        return;  
-    }  
+            String text = getNodeText(node);
 
-    AccessibilityNodeInfo target =  
-            findNetworkSwitch(root, SwitchType.MOBILE);  
+            if (matchesNetworkType(text, type)) {
+                return node;
+            }
+        }
 
-    if (target == null || !target.isCheckable()) {  
+        for (int i = 0; i < node.getChildCount(); i++) {
 
-        if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {  
-            handler.postDelayed(  
-                    () -> verifyMobileData(attempt + 1),  
-                    MOBILE_VERIFY_WAIT  
-            );  
-        } else {  
-            closeQuickSettings();  
-        }  
+            AccessibilityNodeInfo child = node.getChild(i);
 
-        return;  
-    }  
+            if (child == null) continue;
 
-    if (target.isChecked()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+            AccessibilityNodeInfo result =
+                    findNetworkSwitch(child, type);
 
-    clickNodeOrParent(target);  
+            if (result != null) return result;
+        }
 
-    if (attempt < MAX_MOBILE_ENABLE_ATTEMPTS - 1) {  
+        return null;
+    }
 
-        handler.postDelayed(  
-                () -> verifyMobileData(attempt + 1),  
-                MOBILE_VERIFY_WAIT  
-        );  
+    private String getNodeText(AccessibilityNodeInfo node) {
 
-    } else {  
+        StringBuilder result = new StringBuilder();
 
-        handler.postDelayed(  
-                this::verifyMobileDataFinalCheck,  
-                MOBILE_VERIFY_WAIT  
-        );  
-    }  
-}  
+        CharSequence text = node.getText();
+        CharSequence description = node.getContentDescription();
 
-private void verifyMobileDataFinalCheck() {  
+        if (text != null) {
+            result.append(text).append(" ");
+        }
 
-    if (!isMonitoringEnabled()) {  
-        closeQuickSettings();  
-        return;  
-    }  
+        if (description != null) {
+            result.append(description);
+        }
 
-    AccessibilityNodeInfo root = getRootInActiveWindow();  
+        return result.toString().toLowerCase(Locale.ROOT);
+    }
 
-    if (root != null) {  
+    private boolean matchesNetworkType(
+            String value,
+            NetworkType type) {
 
-        AccessibilityNodeInfo target =  
-                findNetworkSwitch(root, SwitchType.MOBILE);  
+        if (type == NetworkType.WIFI) {
+            return value.contains("wi-fi")
+                    || value.contains("wifi")
+                    || value.contains("واي فاي")
+                    || value.contains("وايفاي");
+        }
 
-        if (target != null  
-                && target.isCheckable()  
-                && target.isChecked()) {  
+        return value.contains("بيانات الهاتف")
+                || value.contains("بيانات الجوال")
+                || value.contains("البيانات الخلوية")
+                || value.contains("بيانات الموبايل")
+                || value.contains("mobile data")
+                || value.contains("cellular data")
+                || value.contains("mobile network")
+                || value.contains("données mobiles")
+                || value.contains("donnees mobiles")
+                || value.contains("datos móviles")
+                || value.contains("datos moviles");
+    }
 
-            closeQuickSettings();  
-            return;  
-        }  
-    }  
+    private boolean clickSwitch(
+            AccessibilityNodeInfo networkSwitch) {
 
-    closeQuickSettings();  
-}  
+        if (networkSwitch == null
+                || !networkSwitch.isEnabled()
+                || !networkSwitch.isClickable()) {
+            return false;
+        }
 
-private enum SwitchType {  
-    WIFI,  
-    MOBILE  
-}  
+        return networkSwitch.performAction(
+                AccessibilityNodeInfo.ACTION_CLICK
+        );
+    }
 
-private void setSwitchState(  
-        SwitchType type,  
-        boolean desiredState) {  
+    private void closeQuickSettings() {
 
-    if (type == SwitchType.WIFI) {  
+        if (!panelOpenedByUs) return;
 
-        if (isWifiEnabled() == desiredState) {  
-            return;  
-        }  
-    }  
+        panelOpenedByUs = false;
 
-    AccessibilityNodeInfo root = getRootInActiveWindow();  
+        handler.postDelayed(
+                () -> performGlobalAction(GLOBAL_ACTION_BACK),
+                300
+        );
+    }
 
-    if (root == null) return;  
+    @Override
+    public void onDestroy() {
 
-    AccessibilityNodeInfo target =  
-            findNetworkSwitch(root, type);  
+        handler.removeCallbacksAndMessages(null);
 
-    if (target == null || !target.isCheckable()) return;  
+        if (preferences != null) {
+            preferences.unregisterOnSharedPreferenceChangeListener(this);
+        }
 
-    if (type == SwitchType.MOBILE) {  
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(
+                        networkCallback
+                );
+            } catch (Exception ignored) {
+            }
+        }
 
-        if (target.isChecked() != desiredState) {  
-            clickNodeOrParent(target);  
-        }  
-
-    } else {  
-
-        clickNodeOrParent(target);  
-    }  
-}  
-
-private AccessibilityNodeInfo findNetworkSwitch(  
-        AccessibilityNodeInfo node,  
-        SwitchType type) {  
-
-    if (node == null) return null;  
-
-    CharSequence className = node.getClassName();  
-
-    boolean isSwitch =  
-            node.isCheckable()  
-            || (className != null  
-            && className.toString()  
-            .toLowerCase(Locale.ROOT)  
-            .contains("switch"));  
-
-    if (isSwitch && matchesNetworkLabel(node, type)) {  
-        return node;  
-    }  
-
-    for (int i = 0; i < node.getChildCount(); i++) {  
-
-        AccessibilityNodeInfo result =  
-                findNetworkSwitch(node.getChild(i), type);  
-
-        if (result != null) return result;  
-    }  
-
-    return null;  
-}  
-
-private boolean matchesNetworkLabel(  
-        AccessibilityNodeInfo node,  
-        SwitchType type) {  
-
-    String text = node.getText() == null  
-            ? ""  
-            : node.getText().toString();  
-
-    String description =  
-            node.getContentDescription() == null  
-            ? ""  
-            : node.getContentDescription().toString();  
-
-    String value = (text + " " + description)  
-            .toLowerCase(Locale.ROOT);  
-
-    if (type == SwitchType.WIFI) {  
-        return value.contains("wi-fi")  
-                || value.contains("wifi")  
-                || value.contains("واي فاي");  
-    }  
-
-    return value.contains("mobile data")  
-            || value.contains("cellular data")  
-            || value.contains("données mobiles")  
-            || value.contains("donnees mobiles")  
-            || value.contains("بيانات الهاتف")  
-            || value.contains("بيانات الجوال")  
-            || value.contains("بيانات المحمول");  
-}  
-
-private boolean clickNodeOrParent(  
-        AccessibilityNodeInfo node) {  
-
-    AccessibilityNodeInfo current = node;  
-
-    for (int i = 0; i < 5 && current != null; i++) {  
-
-        if (current.isClickable()) {  
-            return current.performAction(  
-                    AccessibilityNodeInfo.ACTION_CLICK  
-            );  
-        }  
-
-        current = current.getParent();  
-    }  
-
-    return false;  
-}  
-
-private void closeQuickSettings() {  
-
-    handler.removeCallbacks(panelWaitRunnable);  
-
-    if (!panelOpenedByApp) {  
-
-        waitingForConnection = false;  
-        networkSettingsStarted = false;  
-
-        releaseScreenWakeLock();  
-        scheduleNextCheck();  
-        return;  
-    }  
-
-    boolean dismissed = performGlobalAction(  
-            GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE  
-    );  
-
-    if (!dismissed) {  
-        performGlobalAction(GLOBAL_ACTION_BACK);  
-    }  
-
-    handler.postDelayed(() -> {  
-
-        if (panelOpenedByApp) {  
-            performGlobalAction(  
-                    GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE  
-            );  
-        }  
-
-        panelOpenedByApp = false;  
-        waitingForConnection = false;  
-        networkSettingsStarted = false;  
-        panelReadyAttempts = 0;  
-
-        releaseScreenWakeLock();  
-        scheduleNextCheck();  
-
-    }, CLOSE_WAIT);  
-}  
-
-private void releaseScreenWakeLock() {  
-
-    try {  
-        if (screenWakeLock != null  
-                && screenWakeLock.isHeld()) {  
-
-            screenWakeLock.release();  
-        }  
-    } catch (Exception ignored) {  
-    }  
-}  
-
-private void scheduleNextCheck() {  
-
-    handler.removeCallbacks(monitoringRunnable);  
-
-    if (serviceReady && isMonitoringEnabled()) {  
-
-        long delay = getIntervalMinutes() * 60L * 1000L;  
-
-        handler.postDelayed(monitoringRunnable, delay);  
-
-        scheduleWakeAlarm();  
-
-    } else {  
-        cancelWakeAlarm();  
-    }  
-}  
-
-@Override  
-public void onDestroy() {  
-
-    serviceReady = false;  
-
-    handler.removeCallbacksAndMessages(null);  
-
-    releaseScreenWakeLock();  
-
-    cancelWakeAlarm();  
-
-    if (wakeReceiverRegistered && wakeReceiver != null) {  
-        try {  
-            unregisterReceiver(wakeReceiver);  
-        } catch (Exception ignored) {  
-        }  
-    }  
-
-    if (preferences != null) {  
-        preferences.unregisterOnSharedPreferenceChangeListener(this);  
-    }  
-
-    super.onDestroy();  
-}
-
+        super.onDestroy();
+    }
 }
