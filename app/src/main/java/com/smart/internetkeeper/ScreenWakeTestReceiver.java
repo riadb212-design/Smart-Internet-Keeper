@@ -7,6 +7,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.PowerManager;
 import android.os.SystemClock;
 
@@ -27,6 +28,8 @@ public class ScreenWakeTestReceiver extends BroadcastReceiver {
 
     private static final int ALARM_REQUEST_CODE = 7101;
 
+    private static final long SCREEN_WAKE_DURATION = 15000;
+
     @Override
     public void onReceive(Context context, Intent intent) {
 
@@ -46,26 +49,36 @@ public class ScreenWakeTestReceiver extends BroadcastReceiver {
                         Context.POWER_SERVICE
                 );
 
-        PowerManager.WakeLock cpuWakeLock = null;
-
         try {
 
-            // إبقاء المعالج مستيقظاً مؤقتاً فقط.
-            // لا نقوم بإضاءة الشاشة هنا.
+            /*
+             * إيقاظ الشاشة والمعالج مؤقتاً.
+             * نستخدم نفس آلية WakeLock القديمة
+             * مع إضافة ACQUIRE_CAUSES_WAKEUP.
+             */
+
             if (powerManager != null) {
 
-                cpuWakeLock = powerManager.newWakeLock(
-                        PowerManager.PARTIAL_WAKE_LOCK,
-                        "SmartInternetKeeper:CPUWake"
-                );
+                PowerManager.WakeLock screenWakeLock =
+                        powerManager.newWakeLock(
+                                PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                                        | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                                "SmartInternetKeeper:ScreenWake"
+                        );
 
-                cpuWakeLock.acquire(30000);
+                screenWakeLock.setReferenceCounted(false);
+
+                screenWakeLock.acquire(
+                        SCREEN_WAKE_DURATION
+                );
             }
 
-            // إرسال أمر الفحص إلى خدمة Accessibility.
-            // الخدمة تفحص الإنترنت أولاً.
-            // إذا كان موجوداً فلن توقظ الشاشة.
-            // وإذا كان مقطوعاً ستوقظ الشاشة وتفتح اللوحة.
+            /*
+             * إرسال أمر الفحص إلى خدمة Accessibility.
+             * الخدمة تتولى فتح Quick Settings
+             * وتشغيل Wi-Fi وبيانات الهاتف حسب الحاجة.
+             */
+
             Intent wakeIntent = new Intent(
                     InternetAccessibilityService.ACTION_WAKE_AND_CHECK
             );
@@ -75,12 +88,6 @@ public class ScreenWakeTestReceiver extends BroadcastReceiver {
             context.sendBroadcast(wakeIntent);
 
         } catch (Exception ignored) {
-
-        } finally {
-
-            // لا نحرر القفل فوراً حتى لا يتوقف المعالج
-            // قبل أن تبدأ الخدمة تنفيذ الفحص.
-            // ينتهي القفل تلقائياً بعد 30 ثانية.
         }
 
         // جدولة الفحص التالي.
