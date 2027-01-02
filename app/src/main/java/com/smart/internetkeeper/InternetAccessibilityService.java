@@ -27,8 +27,14 @@ public class InternetAccessibilityService extends AccessibilityService
         implements SharedPreferences.OnSharedPreferenceChangeListener {
 
     private static final String PREFS_NAME = "InternetKeeperSettings";
+
     private static final String KEY_MONITOR = "monitor_enabled";
     private static final String KEY_INTERVAL = "interval_minutes";
+    private static final String KEY_PAUSE = "pause_minutes";
+
+    // بيانات حفظ حالة المحاولات والتوقف
+    private static final String KEY_FAILURE_COUNT = "recovery_failure_count";
+    private static final String KEY_PAUSE_UNTIL = "recovery_pause_until";
 
     public static final String ACTION_WAKE_AND_CHECK =
             "com.smart.internetkeeper.WAKE_AND_CHECK";
@@ -36,6 +42,10 @@ public class InternetAccessibilityService extends AccessibilityService
     private static final int DEFAULT_INTERVAL = 1;
     private static final int MIN_INTERVAL = 1;
     private static final int MAX_INTERVAL = 15;
+
+    private static final int DEFAULT_PAUSE_MINUTES = 30;
+
+    private static final int MAX_RECOVERY_FAILURES = 10;
 
     private static final long WAKE_WAIT = 1200;
     private static final long SCREEN_READY_RETRY = 300;
@@ -76,6 +86,10 @@ public class InternetAccessibilityService extends AccessibilityService
     private boolean wakeReceiverRegistered = false;
 
     private boolean networkSettingsStarted = false;
+
+    // تمنع احتساب دورة الاستعادة أكثر من مرة
+    private boolean recoveryCycleActive = false;
+    private boolean closeInProgress = false;
 
     private int panelReadyAttempts = 0;
 
@@ -204,7 +218,9 @@ public class InternetAccessibilityService extends AccessibilityService
     public void onSharedPreferenceChanged(
             SharedPreferences sharedPreferences, String key) {
 
-        if (KEY_MONITOR.equals(key) || KEY_INTERVAL.equals(key)) {
+        if (KEY_MONITOR.equals(key)
+                || KEY_INTERVAL.equals(key)
+                || KEY_PAUSE.equals(key)) {
 
             handler.removeCallbacksAndMessages(null);
 
@@ -214,6 +230,9 @@ public class InternetAccessibilityService extends AccessibilityService
             panelOpenedByApp = false;
             networkSettingsStarted = false;
             panelReadyAttempts = 0;
+
+            recoveryCycleActive = false;
+            closeInProgress = false;
 
             if (isMonitoringEnabled() && serviceReady) {
                 scheduleWakeAlarm();
@@ -238,6 +257,110 @@ public class InternetAccessibilityService extends AccessibilityService
                 MIN_INTERVAL,
                 Math.min(MAX_INTERVAL, value)
         );
+    }
+
+    private int getPauseMinutes() {
+
+        int value = preferences.getInt(
+                KEY_PAUSE, DEFAULT_PAUSE_MINUTES);
+
+        if (value != 30 && value != 45 && value != 60) {
+            return DEFAULT_PAUSE_MINUTES;
+        }
+
+        return value;
+    }
+
+    private int getFailureCount() {
+
+        if (preferences == null) return 0;
+
+        return preferences.getInt(KEY_FAILURE_COUNT, 0);
+    }
+
+    private long getPauseUntil() {
+
+        if (preferences == null) return 0;
+
+        return preferences.getLong(KEY_PAUSE_UNTIL, 0);
+    }
+
+    private boolean isRecoveryPaused() {
+        return System.currentTimeMillis() < getPauseUntil();
+    }
+
+    /*
+     * تصفير حالة الإخفاقات عند عودة الإنترنت.
+     */
+    private void resetRecoveryState() {
+
+        if (preferences == null) return;
+
+        preferences.edit()
+                .putInt(KEY_FAILURE_COUNT, 0)
+                .putLong(KEY_PAUSE_UNTIL, 0)
+                .apply();
+    }
+
+    /*
+     * تسجيل إخفاق واحد فقط بعد انتهاء دورة الاستعادة.
+     */
+    private void registerRecoveryFailure() {
+
+        if (preferences == null) return;
+
+        int failures = getFailureCount() + 1;
+
+        if (failures >= MAX_RECOVERY_FAILURES) {
+
+            long pauseDuration =
+                    getPauseMinutes() * 60L * 1000L;
+
+            long pauseUntil =
+                    System.currentTimeMillis() + pauseDuration;
+
+            preferences.edit()
+                    .putInt(KEY_FAILURE_COUNT, MAX_RECOVERY_FAILURES)
+                    .putLong(KEY_PAUSE_UNTIL, pauseUntil)
+                    .apply();
+
+        } else {
+
+            preferences.edit()
+                    .putInt(KEY_FAILURE_COUNT, failures)
+                    .apply();
+        }
+    }
+
+    /*
+     * إنهاء دورة الاستعادة.
+     * يتم فحص الإنترنت فعلياً قبل تسجيل النجاح أو الإخفاق.
+     */
+    private void finishRecoveryCycle() {
+
+        if (!recoveryCycleActive) {
+            return;
+        }
+
+        recoveryCycleActive = false;
+
+        inspectNetworks();
+
+        if (wifiHasInternet || mobileHasInternet) {
+            resetRecoveryState();
+        } else {
+            registerRecoveryFailure();
+        }
+
+        waitingForConnection = false;
+        panelOpenedByApp = false;
+        networkSettingsStarted = false;
+        panelReadyAttempts = 0;
+        closeInProgress = false;
+
+        releaseScreenWakeLock();
+
+        scheduleNextCheck();
     }
 
     private void scheduleWakeAlarm() {
@@ -313,9 +436,10 @@ public class InternetAccessibilityService extends AccessibilityService
 
         inspectNetworks();
 
+        // إذا عاد الإنترنت، نصفر الإخفاقات ونلغي أي توقف.
         if (wifiHasInternet || mobileHasInternet) {
 
-            waitingForConnection = false;
+            resetRecoveryState();
 
             if (panelOpenedByApp) {
                 closeQuickSettings();
@@ -325,6 +449,30 @@ public class InternetAccessibilityService extends AccessibilityService
 
             return;
         }
+
+        /*
+         * أثناء فترة التوقف:
+         * نفحص الإنترنت فقط، ولا نفتح Quick Settings
+         * ولا ننفذ أي تبديل للشبكات.
+         */
+        if (isRecoveryPaused()) {
+            scheduleNextCheck();
+            return;
+        }
+
+        /*
+         * انتهت فترة التوقف وما زال الإنترنت مقطوعاً.
+         * نبدأ دورة جديدة من المحاولات.
+         */
+        if (getPauseUntil() > 0) {
+            preferences.edit()
+                    .putInt(KEY_FAILURE_COUNT, 0)
+                    .putLong(KEY_PAUSE_UNTIL, 0)
+                    .apply();
+        }
+
+        // بداية دورة استعادة واحدة.
+        recoveryCycleActive = true;
 
         wakeScreenAndOpenPanel();
     }
@@ -375,8 +523,7 @@ public class InternetAccessibilityService extends AccessibilityService
     private void wakeScreenAndOpenPanel() {
 
         if (screenWakeLock == null) {
-            waitingForConnection = false;
-            scheduleNextCheck();
+            finishRecoveryCycle();
             return;
         }
 
@@ -387,6 +534,7 @@ public class InternetAccessibilityService extends AccessibilityService
             panelOpenedByApp = false;
             networkSettingsStarted = false;
             panelReadyAttempts = 0;
+            closeInProgress = false;
 
             handler.postDelayed(
                     () -> waitForScreenReady(0),
@@ -397,7 +545,7 @@ public class InternetAccessibilityService extends AccessibilityService
 
             waitingForConnection = false;
             releaseScreenWakeLock();
-            scheduleNextCheck();
+            finishRecoveryCycle();
         }
     }
 
@@ -406,6 +554,7 @@ public class InternetAccessibilityService extends AccessibilityService
         if (!isMonitoringEnabled()) {
             waitingForConnection = false;
             releaseScreenWakeLock();
+            recoveryCycleActive = false;
             scheduleNextCheck();
             return;
         }
@@ -424,14 +573,12 @@ public class InternetAccessibilityService extends AccessibilityService
             } else {
                 waitingForConnection = false;
                 releaseScreenWakeLock();
-                scheduleNextCheck();
+                finishRecoveryCycle();
             }
 
             return;
         }
 
-        // لا نفتح لوحة الإعدادات فور استيقاظ الشاشة.
-        // ننتظر قليلاً حتى تستقر واجهة النظام.
         handler.postDelayed(
                 this::openQuickSettingsAfterScreenReady,
                 SCREEN_STABLE_WAIT
@@ -443,7 +590,7 @@ public class InternetAccessibilityService extends AccessibilityService
         if (!isMonitoringEnabled() || !waitingForConnection) {
             waitingForConnection = false;
             releaseScreenWakeLock();
-            scheduleNextCheck();
+            finishRecoveryCycle();
             return;
         }
 
@@ -479,7 +626,7 @@ public class InternetAccessibilityService extends AccessibilityService
             waitingForConnection = false;
             panelOpenedByApp = false;
             releaseScreenWakeLock();
-            scheduleNextCheck();
+            finishRecoveryCycle();
         }
     }
 
@@ -498,7 +645,6 @@ public class InternetAccessibilityService extends AccessibilityService
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
 
-        // لا نبدأ أوامر الشبكات قبل ظهور نافذة Quick Settings فعلياً.
         if (root == null) {
 
             if (panelReadyAttempts < MAX_PANEL_READY_ATTEMPTS) {
@@ -513,8 +659,6 @@ public class InternetAccessibilityService extends AccessibilityService
                 return;
             }
 
-            // إذا لم تظهر النافذة، ننهي المحاولة بأمان.
-            // لن نرسل أوامر ضغط عندما تكون الواجهة غير جاهزة.
             closeQuickSettings();
             return;
         }
@@ -831,15 +975,26 @@ public class InternetAccessibilityService extends AccessibilityService
 
         handler.removeCallbacks(panelWaitRunnable);
 
+        if (closeInProgress) {
+            return;
+        }
+
         if (!panelOpenedByApp) {
 
             waitingForConnection = false;
             networkSettingsStarted = false;
 
-            releaseScreenWakeLock();
-            scheduleNextCheck();
+            if (recoveryCycleActive) {
+                finishRecoveryCycle();
+            } else {
+                releaseScreenWakeLock();
+                scheduleNextCheck();
+            }
+
             return;
         }
+
+        closeInProgress = true;
 
         boolean dismissed = performGlobalAction(
                 GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
@@ -857,13 +1012,19 @@ public class InternetAccessibilityService extends AccessibilityService
                 );
             }
 
-            panelOpenedByApp = false;
-            waitingForConnection = false;
-            networkSettingsStarted = false;
-            panelReadyAttempts = 0;
+            if (recoveryCycleActive) {
+                finishRecoveryCycle();
+            } else {
 
-            releaseScreenWakeLock();
-            scheduleNextCheck();
+                panelOpenedByApp = false;
+                waitingForConnection = false;
+                networkSettingsStarted = false;
+                panelReadyAttempts = 0;
+                closeInProgress = false;
+
+                releaseScreenWakeLock();
+                scheduleNextCheck();
+            }
 
         }, CLOSE_WAIT);
     }
